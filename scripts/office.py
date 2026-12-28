@@ -2,7 +2,7 @@
 """pixel-office 技能脚本：让 agent 客户端（Codex/Claude/Qoder/Qwen）接入像素办公室控制台。
 
 Python 3 标准库单文件，跨 Mac/Windows/Linux，零依赖。
-子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / complete / fail / leave / status
+子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / handoff / review / complete / fail / leave / status
 退出码：0 成功；1 其他错误；2 超时/无任务；3 未配对；4 审批被拒；5 本地校验失败。
 所有输出为 JSON（给 agent 读），不要把令牌打印给用户或写进代码仓库。
 """
@@ -59,6 +59,28 @@ def claim_task(cfg, tool, agent, task):
     except OSError:
         path = None
     return path
+
+
+def task_hint(task):
+    """领到协作类任务时的额外提示（流水线/转交子任务/评审/返工）。"""
+    hints = []
+    if task.get("pipeline_id"):
+        hints.append(f"这是流水线「{task.get('pipeline_name') or ''}」第 {task.get('pipeline_step')} 步，"
+                     "complete 的 --summary 会作为 {{prev.result}} 传给下一步，写清结果本身。")
+    if task.get("parent_task_id"):
+        hints.append(f"这是 {task.get('handoff_from') or '其他 agent'} 转交的子任务（深度 {task.get('depth', 0)}），"
+                     "结果会回传给原 agent，summary 写清产出与关键结论。")
+    if task.get("review_of"):
+        hints.append("这是评审任务：只读评审不要改文件。先用 review 子命令提交结论"
+                     f"（review --task-id {task.get('id')} --verdict approve|changes --comment ...，"
+                     "changes 必须给具体可执行意见），再 complete 本评审任务，summary 写结论本身。")
+    if task.get("review_round"):
+        hints.append(f"这是第 {task['review_round']} 轮返工任务：prompt 里有评审意见，逐条处理，"
+                     "complete 的 summary 说明每条意见如何处理；完成后会再次送评审。")
+    if task.get("reviewer_machine_id"):
+        hints.append("本任务配了评审：complete 后会自动生成评审任务，评审通过才算最终完成；"
+                     "summary 与 diff 要让评审者能核查。")
+    return (" " + " ".join(hints)) if hints else ""
 
 
 def home_dir():
@@ -425,7 +447,8 @@ def cmd_wait(args):
                         "message": "已领到控制台批准的任务。任务 prompt/cwd 以 task_file（UTF-8 JSON）为准，"
                                    "终端显示乱码时不要猜、不要因此放弃，读文件。先 report 开始，再动手；"
                                    "危险动作先 request-approval。complete 必须 --summary 写清结果本身；"
-                                   "complete/fail 上报后立即再次 wait 领下一个，不要结束会话。"})
+                                   "complete/fail 上报后立即再次 wait 领下一个，不要结束会话。"
+                                   + task_hint(task)})
         # task 为空但未到总超时，继续长轮询
 
 
@@ -487,7 +510,8 @@ def cmd_serve(args):
                                    "终端显示乱码时不要猜、不要因此放弃，读文件。先 report 开始，再动手；"
                                    "危险动作先 request-approval。complete 必须 --summary 写清结果本身"
                                    "（查天气类把答案写进 summary，不要只写「已完成」）；"
-                                   "complete/fail 上报后立即再次运行 serve 领下一个，不要结束会话。"})
+                                   "complete/fail 上报后立即再次运行 serve 领下一个，不要结束会话。"
+                                   + task_hint(task)})
 
 
 def usage_from_args(args):
@@ -659,6 +683,73 @@ def cmd_finish(args, success):
                            "。**立即再次 serve 领下一个任务，不要结束会话汇报**；只有用户明确说下线才 leave。"})
 
 
+def cmd_handoff(args):
+    cfg = load_config()
+    tool, agent, err = require_agent(cfg, args.tool)
+    if err is not None:
+        return err
+    task_id = args.task_id or (agent.get("current_task") or {}).get("id", "")
+    if not task_id:
+        return out({"ok": False, "error": "没有当前任务，请用 --task-id 指定正在执行的父任务"}, EXIT_INVALID)
+    prompt, err = read_text_arg(args.prompt, getattr(args, "prompt_file", None), "--prompt")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    if not prompt:
+        return out({"ok": False, "error": "handoff 必须带 --prompt（或 --prompt-file）写清上下文、目标与期望产出，"
+                    "对方看不到你的会话上下文"}, EXIT_INVALID)
+    body = {"task_id": task_id, "prompt": prompt}
+    to_machine = (args.to_machine or "").strip()
+    if to_machine.startswith("m_"):
+        body["to_machine_id"] = to_machine
+    else:
+        body["to_machine_name"] = to_machine
+    if args.to_tool:
+        body["to_tool"] = args.to_tool
+    if args.cwd:
+        body["cwd"] = args.cwd
+    if args.mode:
+        body["mode"] = args.mode
+    if args.priority:
+        body["priority"] = args.priority
+    try:
+        resp = hub_request(cfg, "POST", "/api/skill/handoff", body, token=agent["token"])
+    except HubError as e:
+        return out({"ok": False, "error": e.message}, EXIT_ERR)
+    status = resp.get("status")
+    msg = ("子任务已转交并排队。等待期间保持 serve/report 轮询 status 看 child_results 回传，"
+           "全部子任务回传前不要 complete 父任务。" if status == "queued" else
+           "子任务已转交，待控制台审批（已通知用户）。审批通过后对方工位才会领取；"
+           "等待期间轮询 status 看 child_results，全部回传前不要 complete 父任务。")
+    return out({"ok": True, **resp, "message": msg})
+
+
+def cmd_review(args):
+    cfg = load_config()
+    tool, agent, err = require_agent(cfg, args.tool)
+    if err is not None:
+        return err
+    task_id = args.task_id or (agent.get("current_task") or {}).get("id", "")
+    if not task_id:
+        return out({"ok": False, "error": "没有当前任务，请用 --task-id 指定评审任务 id"}, EXIT_INVALID)
+    comment, err = read_text_arg(args.comment, getattr(args, "comment_file", None), "--comment")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    if args.verdict == "changes" and not comment:
+        return out({"ok": False, "error": "verdict=changes 必须带 --comment（或 --comment-file）"
+                    "给具体可执行的修改意见（文件/位置/期望改法）"}, EXIT_INVALID)
+    try:
+        resp = hub_request(cfg, "POST", "/api/skill/review",
+                           {"task_id": task_id, "verdict": args.verdict, "comment": comment},
+                           token=agent["token"])
+    except HubError as e:
+        return out({"ok": False, "error": e.message}, EXIT_ERR)
+    msg = ("评审已通过，原任务最终完成（流水线会推进下一步）。现在 complete 本评审任务，"
+           "--summary 写评审结论，然后立即再次 serve。" if args.verdict == "approve" else
+           "已要求返工，返工任务已生成回原工位。现在 complete 本评审任务，"
+           "--summary 写评审结论，然后立即再次 serve。")
+    return out({"ok": True, **resp, "message": msg})
+
+
 def cmd_leave(args):
     cfg = load_config()
     tool, agent, err = require_agent(cfg, args.tool)
@@ -691,7 +782,17 @@ def cmd_status(args):
     if not local["heartbeat_alive"]:
         hint = ("本地心跳进程未存活：工位会显示离线、派的任务会排队无人领取。"
                 "运行 serve 恢复心跳并进入前台领活循环，不要只跑一次 join/status 就结束。")
+    waiting = bool(resp.get("waiting_subtask"))
+    child_results = resp.get("child_results") or []
+    if waiting:
+        hint = (hint + " " if hint else "") + \
+            "有转交子任务尚未回传（waiting_subtask=true）：保持 serve/report 轮询 status 看 child_results，" \
+            "子任务全部回传前不要 complete 父任务（除非你决定不等并在 summary 说明）。"
     return out({"ok": True, "tool": tool, **resp, **local,
+                "waiting_subtask": waiting,
+                "child_results_summary": [
+                    {"task_id": c.get("task_id"), "status": c.get("status"),
+                     "result": (c.get("result") or "")[:300]} for c in child_results],
                 **({"message": hint} if hint else {})})
 
 
@@ -725,7 +826,7 @@ def main(argv=None):
     p = sub.add_parser("report", help="上报进度")
     p.add_argument("--tool"); p.add_argument("--task")
     p.add_argument("--kind", default="log", choices=["status", "log", "tool", "file"])
-    p.add_argument("--status", choices=["thinking", "working", "waiting_approval", "error", "done", "idle"])
+    p.add_argument("--status", choices=["thinking", "working", "waiting_approval", "waiting_subtask", "error", "done", "idle"])
     p.add_argument("--text", default="")
     p.add_argument("--text-file", help="从 UTF-8 文件读 --text（中文内容优先用这个，防终端编码乱码）")
     add_usage_args(p)  # 可选累计用量，任务卡实时显示
@@ -748,6 +849,25 @@ def main(argv=None):
     p.add_argument("--reason", default="", help="失败原因（必填）")
     p.add_argument("--reason-file", help="从 UTF-8 文件读 --reason")
     add_usage_args(p)
+
+    p = sub.add_parser("handoff", help="把子任务转交给另一台机器/工具（当前任务执行中可用，结果回传 child_results）")
+    p.add_argument("--tool")
+    p.add_argument("--task-id", help="正在执行的父任务 id，默认当前任务")
+    p.add_argument("--to-machine", required=True, help="目标机器名（与控制台工位名一致）或机器 id（m_ 开头）")
+    p.add_argument("--to-tool", help="目标工具名，默认目标机器第一个可用工具")
+    p.add_argument("--prompt", default="", help="子任务内容：写清上下文、目标与期望产出（对方看不到你的会话）")
+    p.add_argument("--prompt-file", help="从 UTF-8 文件读 --prompt（中文长文本优先用这个）")
+    p.add_argument("--cwd", help="目标机器上的工作目录，默认其白名单第一个；须在目标白名单内")
+    p.add_argument("--mode", choices=["read-only", "write"], help="默认 write")
+    p.add_argument("--priority", choices=["high", "normal", "low"], help="默认继承父任务")
+
+    p = sub.add_parser("review", help="提交评审结论（领到评审任务时用，先提交结论再 complete 评审任务）")
+    p.add_argument("--tool")
+    p.add_argument("--task-id", help="评审任务 id，默认当前任务")
+    p.add_argument("--verdict", required=True, choices=["approve", "changes"],
+                   help="approve=通过；changes=要求返工（必须带具体意见）")
+    p.add_argument("--comment", default="", help="评审意见；changes 时必填，具体到文件/位置/期望改法")
+    p.add_argument("--comment-file", help="从 UTF-8 文件读 --comment（中文长意见优先用这个）")
 
     p = sub.add_parser("leave", help="下线")
     p.add_argument("--tool")
@@ -773,6 +893,10 @@ def main(argv=None):
         return cmd_finish(args, True)
     if args.cmd == "fail":
         return cmd_finish(args, False)
+    if args.cmd == "handoff":
+        return cmd_handoff(args)
+    if args.cmd == "review":
+        return cmd_review(args)
     if args.cmd == "leave":
         return cmd_leave(args)
     if args.cmd == "status":

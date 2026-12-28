@@ -78,6 +78,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1 claude
 4. 在控制台派活并批准，agent 用 `wait` 领到任务后开工；
    执行中 `report` 上报进度，危险动作 `request-approval` 等你批准，
    `complete` 上报结果（自动附 git diff 摘要），`leave` 下线。
+   多工位协作：agent 可用 `handoff` 把子任务转交给另一台机器
+   （结果回传 `child_results`），领到评审任务时用 `review`
+   提交 approve/changes 结论；流水线任务的完成摘要会传给下一步。
 
 令牌保存在 `~/.pixel-office/config.json`（权限 0600），
 之后重新上线直接 `join --tool <工具名>`，不再需要 token。

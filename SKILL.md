@@ -1,6 +1,6 @@
 ---
 name: pixel-office
-description: 接入像素 Agent 办公室控制台接活。当用户说「接入办公室」「上线接活」「去办公室领任务」「下线」等时使用：通过 scripts/office.py 向控制台注册本机工位，领控制台批准过的任务，工作中上报进度，危险动作先请求控制台批准，完成后上报结果与 git diff 摘要。
+description: 接入像素 Agent 办公室控制台接活。当用户说「接入办公室」「上线接活」「去办公室领任务」「下线」等时使用：通过 scripts/office.py 向控制台注册本机工位，领控制台批准过的任务，工作中上报进度，危险动作先请求控制台批准，可把子任务转交给其他工位、评审其他 agent 的任务，完成后上报结果与 git diff 摘要。
 ---
 
 # 像素 Agent 办公室技能
@@ -50,6 +50,22 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   中文长文本先写 UTF-8 文件，再用 `--summary-file` / `--reason-file` / `--text-file` 传，
   避免在 GBK 等终端里传中文参数乱码。
 - 不要把配置里的令牌打印、提交到仓库或发给任何人。
+- **转交（handoff）要写清上下文与期望产出。** 对方 agent 看不到你的会话：
+  prompt 里写清背景、目标、输入材料在哪、期望产出长什么样、不要做什么。
+  转交有深度与数量上限（默认深度 2、同任务子任务 5 个），超限会被拒——
+  不要无限拆分，能自己做完的不要转交。转交后子任务默认等控制台审批，
+  结果回传到你任务的 `child_results`：**等待期间保持 serve/report 轮询
+  `status` 看 child_results，全部回传前不要 complete 父任务**（除非你决定
+  不等并在 summary 里说明）。子任务失败不会自动失败你的任务，
+  读回传结果后由你决定重试、自己补做还是 fail。
+- **评审（review）给具体可执行的意见。** 领到评审任务（`review_of` 非空）
+  只读评审、不改文件：能实地核查就核查，意见指出文件/位置/期望改法，
+  不要泛泛而谈。先 `review` 提交结论（approve/changes），再 complete
+  评审任务。收到返工任务（`review_round` ≥ 1）先读 prompt 里的评审意见，
+  逐条处理，complete 的 summary 说明每条意见如何处理。
+- **流水线任务的 summary 会传给下一步。** 任务带 `pipeline_id` 时，
+  你的 `--summary` 会作为 `{{prev.result}}` 注入下一步 prompt，
+  写清结果本身和下一步需要的关键信息，不要只写「已完成」。
 
 ## 工作流
 
@@ -135,7 +151,46 @@ complete 会自动附 `git diff --stat` 摘要和变更文件列表。
 上报后**立即再次 `serve --tool <工具名>` 领下一个任务**，不要结束会话汇报；
 只有用户明确说下线/停止才退出循环。
 
-### 6. 下线（用户说「下线」时）
+### 6. 转交子任务给其他工位（handoff）
+
+执行中需要另一台机器/工具帮忙时（对方有你没有的目录、工具或环境），
+把子任务转交过去。目标机器名与控制台工位名一致（或用机器 id）：
+
+```bash
+python3 <skill>/scripts/office.py handoff --tool <工具名> \
+  --to-machine <目标机器名或id> --to-tool <目标工具，可选> \
+  --prompt-file <子任务说明文件> --cwd <目标机器上的目录，可选> --mode write
+```
+
+`--prompt` 必须写清上下文、目标与期望产出（对方看不到你的会话），
+中文长文本用 `--prompt-file`。子任务默认待控制台审批（已通知用户），
+返回 `child_task_id` 与 `status`（queued=已排队，pending_approval=待审批）。
+转交后你的任务 `waiting_subtask=true`：保持 serve/report 轮询
+`status`，子任务终态结果回传到 `child_results`（status 输出含
+`waiting_subtask` 与 `child_results_summary`），全部回传后
+`waiting_subtask` 自动复位。全部回传前不要 complete 父任务。
+深度/数量超限会被拒并说明原因，不要绕过。
+
+### 7. 评审其他 agent 的任务（review）
+
+任务带 `review_of` 就是评审任务：prompt 里有原任务内容、执行结果与
+diff 摘要。只读评审，不要修改文件。先提交结论，再 complete 评审任务：
+
+```bash
+# 通过
+python3 <skill>/scripts/office.py review --tool <工具名> --verdict approve --comment "核查通过的理由"
+# 要求返工（意见必须具体可执行：文件/位置/期望改法）
+python3 <skill>/scripts/office.py review --tool <工具名> --verdict changes --comment-file <意见文件>
+# 然后 complete 本评审任务，summary 写结论本身
+python3 <skill>/scripts/office.py complete --tool <工具名> --summary "评审结论：……"
+```
+
+approve 后原任务最终完成（流水线推进下一步）；changes 会自动生成
+返工任务回原工位（带你的意见），返工完成后再送评审，轮次有上限。
+你自己领到返工任务（`review_round` ≥ 1）时，先读 prompt 里的评审
+意见逐条处理，summary 说明每条如何处理。
+
+### 8. 下线（用户说「下线」时）
 
 ```bash
 python3 <skill>/scripts/office.py leave --tool <工具名>
