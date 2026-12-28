@@ -1,6 +1,6 @@
 ---
 name: pixel-office
-description: 接入像素 Agent 办公室控制台接活。当用户说「接入办公室」「上线接活」「去办公室领任务」「下线」等时使用：通过 scripts/office.py 向控制台注册本机工位，领控制台批准过的任务，工作中上报进度，危险动作先请求控制台批准，可把子任务转交给其他工位、评审其他 agent 的任务，完成后上报结果与 git diff 摘要。
+description: 接入像素 Agent 办公室控制台接活。当用户说「接入办公室」「上线接活」「去办公室领任务」「下线」等时使用：通过 scripts/office.py 向控制台注册本机工位，领控制台批准过的任务，工作中上报进度，危险动作先请求控制台批准，可把子任务转交给其他工位、评审其他 agent 的任务，worktree 隔离任务在独立分支里改并可自动建 PR，完成后上报结果与 git diff 摘要。
 ---
 
 # 像素 Agent 办公室技能
@@ -40,7 +40,29 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   删文件、git push、部署/发布、安装软件包、改白名单目录之外的文件、
   改系统配置、对外发消息。审批被拒（退出码 4）**不许绕过、不许换个方式偷偷做**，
   换方案或向用户说明。审批超时（退出码 2）同样不许先做。
+  唯一预批准例外：隔离任务勾选了 `create_pr` 时，push 该任务的 `office/<短id>`
+  分支并创建 PR 已由任务勾选预批准，由 complete 脚本自动执行，不必再
+  request-approval（见下条）；其他分支的 push/PR 仍须审批。
 - 只在任务指定的 `cwd`（且在 join 声明的目录白名单内）工作。
+- **worktree 隔离任务（`isolation="worktree"`）只在 worktree 内改。**
+  serve/wait 领到这类任务时脚本已自动建好（或复用重试任务的）git worktree：
+  分支 `office/<任务短id>`、路径为仓库根同级 `<仓库名>-wt-<短id>`，返回的
+  `cwd` 已改写为 worktree 内实际目录（`original_cwd` 是主仓库原目录，
+  `branch`/`worktree_path`/`base_branch` 在 task_file 里），prompt 末尾附隔离说明。
+  只在该 `cwd` 内修改文件，**不要动主仓库（original_cwd）的任何文件与分支，
+  不要 merge 回主分支，不要删除 worktree/分支**——清理与合并由控制台统一处理。
+  完成后 `complete` 上报即可：脚本会自动把未提交改动 commit 到 office 分支
+  并上报 diff 全文（你也可以先自行 commit 到该分支）；`fail` 时脚本也会上报
+  branch/worktree_path 便于控制台清理。
+  `create_pr=true` 已预批准该分支 push+建 PR（complete 脚本自动执行，
+  不要自己重复 push/建 PR；已手动建好 PR 时用 `complete --pr-url <URL>` 上报，
+  优先于自动建 PR）；自动建 PR 失败（无 remote/gh 未装未登录/push 被拒）时
+  脚本写 `pr_note` 说明降级原因、任务仍 complete，**不要假装建了 PR**，
+  summary 里如实提一句。`create_pr=false`（未勾选）时不许 push/建 PR，
+  确需 push/PR 必须先 `request-approval`。
+  **worktree 创建失败（非 git 仓库/base 分支不存在/路径冲突）已由脚本直接
+  fail 上报**：serve 会继续领下一任务，wait 返回 `task_failed:true`；
+  这时**绝不要在原目录继续执行该任务**，回到 serve/wait 领新任务即可。
 - **任务原文以文件为准，终端乱码不许放弃任务。** serve/wait 领到任务时输出含
   `task_file`（`~/.pixel-office/current-task-<工具名>.json`，UTF-8），
   prompt/cwd 以该文件内容为准；stdout JSON 已做 ASCII 转义，解析后即还原中文。
@@ -63,6 +85,10 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   不要泛泛而谈。先 `review` 提交结论（approve/changes），再 complete
   评审任务。收到返工任务（`review_round` ≥ 1）先读 prompt 里的评审意见，
   逐条处理，complete 的 summary 说明每条意见如何处理。
+  评审 prompt 含 PR 链接时，本机有 `gh` 可用 `gh pr view/diff/checks <链接>`
+  只读辅助核查；`gh pr comment` 属对外发消息，除非 prompt 明确要求在 PR 上
+  留言，否则先 `request-approval`。无论是否用 gh，verdict 仍必须走
+  `office.py review` 提交，不要只在 PR 上留言代替评审结论。
 - **产物文件用 --attach 上报，不要只报路径。** 生成了报告、图片、数据文件、
   日志等产物时，complete/fail/report 带 `--attach <文件>`（可多次）把文件本身
   上传到控制台，用户在任务卡/看板上直接预览下载；只在 summary 里写本地路径
@@ -115,6 +141,11 @@ serve 上线时会启动后台心跳并自检（输出含 `heartbeat_pid`、
 
 - 领到任务：serve 返回含 `task`（id、cwd、mode、prompt）与 `task_file`。
   这是控制台已批准的任务，可以开工；prompt/cwd 以 task_file（UTF-8）为准。
+- 隔离任务（`isolation="worktree"`）：task 的 `cwd` 已是脚本建好的 worktree
+  内目录，另有 `original_cwd`/`branch`/`worktree_path`/`base_branch`/`create_pr`
+  字段，prompt 末尾有隔离说明段——只在该 cwd 改，不要动主仓库（见铁律）。
+  worktree 创建失败时脚本已 fail 该任务：serve 自动继续领下一任务，
+  wait 返回 `{"ok":false,"task_failed":true,...}`，不要在原目录执行。
 - serve 默认无限等待（内部自动处理超时重等、断线重试、心跳死亡重启），
   不需要你自己编排 wait 循环。单独的 `wait --tool <工具名>`（默认等 600 秒）
   仅作调试用；用它时超时（退出码 2）必须立即再次 wait。
@@ -154,6 +185,13 @@ python3 <skill>/scripts/office.py fail --tool <工具名> --reason "依赖服务
 `--summary` 必填且必须是结果本身（用户在控制台任务卡上看的就是它），
 只写「已完成」等于没汇报；`fail` 的 `--reason` 同样必填。
 complete 会自动附 `git diff --stat` 摘要和变更文件列表。
+隔离任务 complete 时脚本自动收尾：未提交改动 commit 到 `office/<短id>` 分支、
+上报 diff 全文（截断 100000 字符）与 branch/worktree_path；
+`create_pr=true` 时自动 push 该分支并用 `gh pr create` 建 PR、上报 `pr_url`
+（已预批准，无需 request-approval），失败写 `pr_note` 降级原因、任务仍完成；
+已手动建 PR 用 `--pr-url <URL>` 上报（优先于自动）。不要 merge 回主分支、
+不要删 worktree，控制台统一处理。隔离任务 fail 时脚本同样上报
+branch/worktree_path 便于控制台清理。
 有产物文件时带 `--attach` 上传（可多次），如
 `complete --tool <工具名> --summary-file <结果文件> --attach report.md --attach chart.png`；
 report 途中也可 `--attach` 先交中间产物。附件上传失败时 complete 不会上报，
@@ -191,7 +229,10 @@ python3 <skill>/scripts/office.py handoff --tool <工具名> \
 ### 7. 评审其他 agent 的任务（review）
 
 任务带 `review_of` 就是评审任务：prompt 里有原任务内容、执行结果与
-diff 摘要。只读评审，不要修改文件。先提交结论，再 complete 评审任务：
+diff 摘要（原任务建了 PR 时 prompt 里还会带 PR 链接，本机有 `gh` 可用
+`gh pr view/diff/checks <链接>` 辅助核查；`gh pr comment` 除非 prompt
+明确要求否则先 request-approval，verdict 仍走下面的 review 命令）。
+只读评审，不要修改文件。先提交结论，再 complete 评审任务：
 
 ```bash
 # 通过

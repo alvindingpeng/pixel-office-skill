@@ -2,6 +2,9 @@
 
 同一份技能包（本目录：`SKILL.md` + `scripts/office.py`）复制到各客户端的
 技能目录即可，格式相同、安装目录不同。需要 Python 3（标准库，零依赖）。
+worktree 隔离任务另需本机有 `git`；勾选 create_pr 自动建 PR 时另需
+GitHub CLI `gh` 且已 `gh auth login`（没有 gh 时任务仍完成，只在
+pr_note 里说明未建 PR 的原因）。
 
 | 客户端 | 安装目录 |
 |---|---|

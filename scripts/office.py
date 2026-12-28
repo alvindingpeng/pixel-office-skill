@@ -3,6 +3,8 @@
 
 Python 3 标准库单文件，跨 Mac/Windows/Linux，零依赖。
 子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / handoff / review / complete / fail / leave / status
+isolation=worktree 任务：领活时自动建/复用 git worktree（office/<短id> 分支）并改写 cwd，
+失败直接 fail 上报不退回原目录；complete 自动 commit+diff，create_pr 时 push 并 gh 建 PR（失败写 pr_note 降级）。
 退出码：0 成功；1 其他错误；2 超时/无任务；3 未配对；4 审批被拒；5 本地校验失败。
 所有输出为 JSON（给 agent 读），不要把令牌打印给用户或写进代码仓库。
 """
@@ -10,6 +12,8 @@ import argparse
 import json
 import os
 import platform
+import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -42,6 +46,225 @@ def read_text_arg(value, file_path, label):
 
 def current_task_path(tool):
     return os.path.join(home_dir(), f"current-task-{tool}.json")
+
+
+# ---------- worktree 隔离（isolation="worktree"） ----------
+
+class IsolationError(Exception):
+    """隔离准备/收尾失败。branch/worktree_path 已知时带上，便于 fail 上报控制台清理。"""
+
+    def __init__(self, message, branch="", worktree_path=""):
+        super().__init__(message)
+        self.message = message
+        self.branch = branch
+        self.worktree_path = worktree_path
+
+
+def _cmd_env():
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"  # push 等不许卡在交互式凭据提示上
+    return env
+
+
+def run_cmd(argv, cwd=None, timeout=60):
+    """跑本地命令（git/gh），返回 CompletedProcess；命令不存在等 OSError 转成失败结果。"""
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              env=_cmd_env())
+    except subprocess.TimeoutExpired as e:
+        return subprocess.CompletedProcess(argv, 124, e.stdout or "",
+                                           f"命令超时（{timeout}s）: {' '.join(argv)}")
+    except OSError as e:
+        return subprocess.CompletedProcess(argv, 127, "", str(e))
+
+
+def run_git(repo, *args, timeout=60):
+    argv = ["git"]
+    if repo:
+        argv += ["-C", repo]
+    argv += list(args)
+    return run_cmd(argv, timeout=timeout)
+
+
+def _key_lines(text, max_lines=5, max_chars=1000):
+    """stderr 关键行摘要：取最后几行非空行拼接并截断（pr_note/报错用）。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    joined = " | ".join(lines[-max_lines:])
+    return joined[:max_chars]
+
+
+def _norm_path(p):
+    return os.path.normcase(os.path.realpath(p))
+
+
+def _git_out(repo, *args, timeout=60):
+    """git 命令成功返回 strip 后 stdout，失败返回 None。"""
+    r = run_git(repo, *args, timeout=timeout)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def prepare_worktree(task):
+    """isolation=worktree 领任务时建/复用 worktree 并改写 task（cwd/prompt/隔离字段）。
+
+    成功原地修改 task 并返回；失败抛 IsolationError，调用方必须 fail 上报，
+    绝不退回原目录执行。重试任务同名 worktree/分支复用，不重置已有改动。
+    """
+    task_id = str(task.get("id") or "")
+    short = task_id[2:] if task_id.startswith("t_") else task_id
+    short = re.sub(r"[^A-Za-z0-9._-]", "-", short).strip(".-")
+    if not short:
+        raise IsolationError(f"隔离任务 id 无法生成分支名: {task_id!r}")
+    branch = f"office/{short}"
+    original_cwd = (task.get("cwd") or "").strip()
+    if not original_cwd:
+        raise IsolationError("隔离任务未指定 cwd，无法创建 worktree", branch=branch)
+    # 校验 git 仓库；仓库根可能与 cwd 不同（cwd 是子目录）
+    r = run_git(original_cwd, "rev-parse", "--show-toplevel", timeout=15)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise IsolationError(
+            f"隔离任务要求 worktree，但 cwd 不是 git 仓库（或目录不存在）: {original_cwd}。"
+            f"git rev-parse 报错: {_key_lines(r.stderr) or '无输出'}。"
+            "已按隔离失败上报，不在原目录执行。", branch=branch)
+    repo_root = os.path.realpath(r.stdout.strip())
+    rel = os.path.relpath(os.path.realpath(original_cwd), repo_root)
+    if rel.startswith(".." + os.sep) or rel == "..":
+        raise IsolationError(f"cwd 不在 git 仓库根内: cwd={original_cwd} repo={repo_root}",
+                             branch=branch)
+    repo_name = os.path.basename(repo_root)
+    if not repo_name:
+        raise IsolationError(f"无法从仓库根生成 worktree 路径: {repo_root}", branch=branch)
+    worktree_path = os.path.join(os.path.dirname(repo_root), f"{repo_name}-wt-{short}")
+    base_branch = (task.get("base_branch") or "").strip()
+
+    def fail(msg):
+        return IsolationError(msg, branch=branch, worktree_path=worktree_path)
+
+    # 已注册 worktree 清单：路径 -> 分支（detached 时为 None）
+    registered = {}
+    branch_checked_out_at = None
+    lst = run_git(repo_root, "worktree", "list", "--porcelain", timeout=15)
+    if lst.returncode != 0:
+        raise fail(f"git worktree list 失败: {_key_lines(lst.stderr)}")
+    cur_path = None
+    for line in lst.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_path = line[len("worktree "):].strip()
+            registered[_norm_path(cur_path)] = None
+        elif line.startswith("branch ") and cur_path:
+            ref = line[len("branch "):].strip()
+            name = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+            registered[_norm_path(cur_path)] = name
+            if name == branch:
+                branch_checked_out_at = cur_path
+    branch_exists = run_git(repo_root, "show-ref", "--verify", "--quiet",
+                            f"refs/heads/{branch}", timeout=15).returncode == 0
+    path_registered_branch = registered.get(_norm_path(worktree_path), "<未注册>")
+    path_exists = os.path.exists(worktree_path)
+
+    reuse = False
+    if path_exists:
+        if path_registered_branch == branch:
+            reuse = True  # 重试任务复用已有 worktree（含未提交改动，不重置）
+        elif path_registered_branch == "<未注册>":
+            raise fail(f"worktree 路径已存在但不是已注册的 git worktree，拒绝覆盖: {worktree_path}。"
+                       "请人工清理该目录后重试任务。")
+        else:
+            raise fail(f"worktree 路径已被其他分支占用: {worktree_path} 当前分支="
+                       f"{path_registered_branch or '(detached HEAD)'}，期望 {branch}。拒绝复用。")
+    elif branch_checked_out_at:
+        raise fail(f"分支 {branch} 已在其他 worktree 检出: {branch_checked_out_at}，"
+                   f"无法再建 {worktree_path}。请人工清理后重试任务。")
+
+    # base 解析：base_branch 非空基于它，否则当前 HEAD；复用时以 merge-base 为 diff 基准
+    base_commit = None
+    if base_branch:
+        base_commit = _git_out(repo_root, "rev-parse", "--verify", "--quiet",
+                               f"{base_branch}^{{commit}}", timeout=15)
+        if not base_commit:
+            raise fail(f"隔离任务的 base 分支不存在: {base_branch}（仓库 {repo_root}）。"
+                       "已按隔离失败上报，不在原目录执行。")
+    if not reuse:
+        if branch_exists:
+            # 分支存在但无 worktree：基于已有分支建 worktree
+            if not base_commit:
+                base_commit = (_git_out(repo_root, "merge-base", branch, "HEAD", timeout=15)
+                               or _git_out(repo_root, "rev-parse", "--verify", "--quiet",
+                                           f"{branch}^{{commit}}", timeout=15))
+            r = run_git(repo_root, "worktree", "add", worktree_path, branch, timeout=120)
+        else:
+            base_ref = base_branch or "HEAD"
+            if not base_commit:
+                base_commit = _git_out(repo_root, "rev-parse", "--verify", "--quiet",
+                                       "HEAD^{commit}", timeout=15)
+                if not base_commit:
+                    raise fail(f"仓库尚无任何提交（HEAD 不存在），无法创建 worktree: {repo_root}")
+            r = run_git(repo_root, "worktree", "add", worktree_path, "-b", branch, base_ref,
+                        timeout=120)
+        if r.returncode != 0:
+            raise fail(f"git worktree add 失败（{worktree_path}，分支 {branch}，"
+                       f"base {base_branch or 'HEAD'}）: {_key_lines(r.stderr) or _key_lines(r.stdout)}。"
+                       "已按隔离失败上报，不在原目录执行。")
+    elif not base_commit:
+        base_commit = (_git_out(repo_root, "merge-base", branch, "HEAD", timeout=15)
+                       or _git_out(repo_root, "rev-parse", "--verify", "--quiet",
+                                   f"{branch}^{{commit}}", timeout=15) or "")
+
+    # 复核 worktree 真实状态：顶层目录与当前分支必须对得上
+    top = _git_out(worktree_path, "rev-parse", "--show-toplevel", timeout=15)
+    cur_branch = _git_out(worktree_path, "rev-parse", "--abbrev-ref", "HEAD", timeout=15)
+    if not top or _norm_path(top) != _norm_path(worktree_path) or cur_branch != branch:
+        raise fail(f"worktree 复核不一致: path={worktree_path} toplevel={top} "
+                   f"branch={cur_branch}，期望分支 {branch}。拒绝在该目录执行。")
+    work_cwd = worktree_path if rel == "." else os.path.join(worktree_path, rel)
+    try:
+        os.makedirs(work_cwd, exist_ok=True)  # 子目录在 base 分支上可能不存在
+    except OSError as e:
+        raise fail(f"无法创建 worktree 内工作目录 {work_cwd}: {e}")
+
+    create_pr = bool(task.get("create_pr"))
+    task["original_cwd"] = original_cwd
+    task["cwd"] = work_cwd
+    task["branch"] = branch
+    task["worktree_path"] = worktree_path
+    task["base_branch"] = base_branch
+    task["base_commit"] = base_commit or ""
+    task["create_pr"] = create_pr
+    prompt = task.get("prompt") or ""
+    if "[像素办公室隔离任务]" not in prompt:
+        pr_note = ("本任务已勾选 create_pr：push 该分支并创建 PR 已预批准，由 complete 脚本自动执行，"
+                   "无需再 request-approval，也不要自己重复 push/建 PR；"
+                   "若你已手动建好 PR，complete 时用 --pr-url <URL> 上报。"
+                   if create_pr else
+                   "本任务未勾选 create_pr：不要 push、不要建 PR；如确需 push/PR 必须先 request-approval。")
+        prompt += (
+            "\n\n[像素办公室隔离任务]\n"
+            f"- 本任务在 git worktree 内隔离执行：工作目录 {work_cwd}，分支 {branch}，"
+            f"worktree {worktree_path}，base {base_branch or '当前 HEAD'}"
+            + ("（复用已有 worktree/分支，可能含上次尝试的未提交改动，先 git status 核查）" if reuse else "")
+            + "。\n"
+            f"- 只在上述 worktree 工作目录内修改文件；原目录 {original_cwd} 是主仓库，"
+            "不要在那里改任何文件，不要动主仓库的分支与工作区。\n"
+            "- 完成后用 office.py complete 上报：脚本会自动把未提交改动 commit 到 "
+            f"{branch} 分支并上报 diff（你也可以先自行 commit 到该分支）。"
+            "不要 merge 回主分支，不要删除 worktree/分支，控制台统一处理清理。\n"
+            f"- {pr_note}")
+        task["prompt"] = prompt
+    return task
+
+
+def report_isolation_failure(cfg, agent, task, err):
+    """隔离准备失败时调用 fail 接口上报；返回 (是否上报成功, 上报错误信息)。"""
+    body = {"task_id": task.get("id", ""), "final_output": "", "reason": err.message,
+            "diff_stat": "", "changed_files": [], "duration_ms": 0,
+            "branch": err.branch or task.get("branch") or "",
+            "worktree_path": err.worktree_path or task.get("worktree_path") or "",
+            "pr_url": "", "pr_note": "", "diff_text": ""}
+    try:
+        hub_request(cfg, "POST", "/api/skill/fail", body, token=agent.get("token"))
+        return True, ""
+    except HubError as e:
+        return False, e.message
 
 
 def download_input_attachments(cfg, agent, task):
@@ -77,12 +300,25 @@ def download_input_attachments(cfg, agent, task):
 
 
 def claim_task(cfg, tool, agent, task):
-    """领取任务：保存 current_task、下载输入附件，并把任务完整 JSON 以 UTF-8 写文件（prompt/cwd 以文件为准）。"""
+    """领取任务：保存 current_task、下载输入附件，并把任务完整 JSON 以 UTF-8 写文件（prompt/cwd 以文件为准）。
+
+    isolation=worktree 时先建/复用 worktree 并改写 cwd/prompt；失败抛 IsolationError，
+    调用方 fail 上报后继续领活，绝不退回原目录执行。
+    """
+    if (task.get("isolation") or "") == "worktree":
+        prepare_worktree(task)
     local_atts = download_input_attachments(cfg, agent, task)
     if local_atts:
         task["local_attachments"] = local_atts
     agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
                              "started_at": time.time()}
+    if (task.get("isolation") or "") == "worktree":
+        # 隔离字段双写 config 与 current-task 文件，complete 时任一处都能找回
+        agent["current_task"].update({
+            "isolation": "worktree", "original_cwd": task.get("original_cwd", ""),
+            "branch": task.get("branch", ""), "worktree_path": task.get("worktree_path", ""),
+            "base_branch": task.get("base_branch", ""), "base_commit": task.get("base_commit", ""),
+            "create_pr": bool(task.get("create_pr"))})
     cfg.setdefault("agents", {})[tool] = agent
     save_config(cfg)
     path = current_task_path(tool)
@@ -120,6 +356,16 @@ def task_hint(task):
     if task.get("reviewer_machine_id"):
         hints.append("本任务配了评审：complete 后会自动生成评审任务，评审通过才算最终完成；"
                      "summary 与 diff 要让评审者能核查。")
+    if (task.get("isolation") or "") == "worktree":
+        hints.append(f"这是 worktree 隔离任务：只在 cwd（{task.get('cwd')}，分支 "
+                     f"{task.get('branch')}）内改文件，不要动主仓库 {task.get('original_cwd')}，"
+                     "不要 merge 回主分支、不要删 worktree；complete 脚本会自动 commit 并上报 diff"
+                     + ("，且 create_pr 已预批准、脚本会自动 push 该分支并建 PR，无需 request-approval。"
+                        if task.get("create_pr") else
+                        "；未勾选 create_pr，不要 push/建 PR，需要时先 request-approval。"))
+    if task.get("review_of") and re.search(r"https?://\S+/pull/\d+", task.get("prompt") or ""):
+        hints.append("评审 prompt 含 PR 链接：本机有 gh 时可用 gh pr view/diff/checks <链接> "
+                     "辅助核查（只读）；结论仍必须用 office.py review 提交，不要只在 PR 上留言代替 verdict。")
     return (" " + " ".join(hints)) if hints else ""
 
 
@@ -567,7 +813,20 @@ def cmd_wait(args):
         if task:
             cfg = load_config()
             _, agent = pick_agent(cfg, tool)
-            task_file = claim_task(cfg, tool, agent, task)
+            try:
+                task_file = claim_task(cfg, tool, agent, task)
+            except IsolationError as e:
+                reported, report_err = report_isolation_failure(cfg, agent, task, e)
+                return out({"ok": False, "error": e.message, "task_failed": reported,
+                            "task_id": task.get("id"), "branch": e.branch,
+                            "worktree_path": e.worktree_path,
+                            **({"fail_report_error": report_err} if report_err else {}),
+                            "message": "worktree 隔离准备失败，任务已 fail 上报"
+                                       "（绝不在原目录继续执行）。立即再次 wait 领下一个任务。"
+                                       if reported else
+                                       "worktree 隔离准备失败，且 fail 上报也失败（见 fail_report_error）；"
+                                       "绝不在原目录执行该任务，请把情况告诉用户。"},
+                           EXIT_ERR)
             return out({"ok": True, "task": task, "task_file": task_file,
                         "message": "已领到控制台批准的任务。任务 prompt/cwd 以 task_file（UTF-8 JSON）为准，"
                                    "终端显示乱码时不要猜、不要因此放弃，读文件。先 report 开始，再动手；"
@@ -628,7 +887,19 @@ def cmd_serve(args):
         if task:
             cfg = load_config()
             _, agent = pick_agent(cfg, tool)
-            task_file = claim_task(cfg, tool, agent, task)
+            try:
+                task_file = claim_task(cfg, tool, agent, task)
+            except IsolationError as e:
+                # 隔离失败已 fail 上报（绝不退回原目录执行），serve 继续领下一任务
+                reported, report_err = report_isolation_failure(cfg, agent, task, e)
+                print(json.dumps({"ok": False, "event": "isolation_failed",
+                                  "task_id": task.get("id"), "error": e.message,
+                                  "task_failed": reported, "branch": e.branch,
+                                  "worktree_path": e.worktree_path,
+                                  **({"fail_report_error": report_err} if report_err else {}),
+                                  "message": "worktree 隔离准备失败，任务已 fail 上报，继续领下一任务"},
+                                 ensure_ascii=True), flush=True)
+                continue
             return out({"ok": True, "task": task, "task_file": task_file,
                         "next_action": "读 task_file 执行任务 -> complete --summary 写清结果 -> 再次运行 serve",
                         "message": "已领到控制台批准的任务。任务 prompt/cwd 以 task_file（UTF-8 JSON）为准，"
@@ -760,6 +1031,151 @@ def cwd_in_roots(cwd, roots):
     return False
 
 
+def load_current_task_file(tool, task_id):
+    """读 current-task-<tool>.json；id 与当前任务不符（旧任务残留）时不用。"""
+    try:
+        with open(current_task_path(tool), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or str(data.get("id") or "") != str(task_id):
+        return {}
+    return data
+
+
+def finalize_worktree(task_id, stored, summary, manual_pr_url=""):
+    """隔离任务 complete 收尾：commit 未提交改动、算 diff、按 create_pr push+建 PR。
+
+    返回上报字段 dict（diff_stat/changed_files/diff_text/branch/worktree_path/pr_url/pr_note）。
+    commit/diff 等硬失败抛 IsolationError（任务不上报完成，agent 修好后重试 complete）；
+    push/gh 失败只降级写 pr_note，任务仍 complete，绝不假装建了 PR。
+    """
+    branch = stored.get("branch") or ""
+    worktree_path = stored.get("worktree_path") or ""
+    base_branch = (stored.get("base_branch") or "").strip()
+    base_commit = (stored.get("base_commit") or "").strip()
+    create_pr = bool(stored.get("create_pr"))
+
+    def fail(msg):
+        return IsolationError(msg, branch=branch, worktree_path=worktree_path)
+
+    if not worktree_path or not os.path.isdir(worktree_path):
+        raise fail(f"隔离任务的 worktree 不存在: {worktree_path or '(current-task 未记录)'}，"
+                   "无法收尾 commit/diff，任务未上报完成。")
+    top = _git_out(worktree_path, "rev-parse", "--show-toplevel", timeout=15)
+    if not top or _norm_path(top) != _norm_path(worktree_path):
+        raise fail(f"{worktree_path} 不是 git worktree 顶层目录（toplevel={top}），拒绝收尾。")
+    cur_branch = _git_out(worktree_path, "rev-parse", "--abbrev-ref", "HEAD", timeout=15)
+    if branch and cur_branch != branch:
+        raise fail(f"worktree 当前分支是 {cur_branch}，不是任务分支 {branch}；"
+                   f"请先 git -C {worktree_path} switch {branch} 再重试 complete，任务未上报完成。")
+    branch = branch or cur_branch or ""
+
+    # 未提交改动自动 commit（agent 已自行 commit 且工作区干净则跳过）
+    committed = False
+    first_line = (summary or "").strip().splitlines()[0][:100] if (summary or "").strip() else ""
+    for _ in range(3):  # commit hook 可能再改文件，循环到干净为止
+        status = run_git(worktree_path, "status", "--porcelain", timeout=30)
+        if status.returncode != 0:
+            raise fail(f"git status 失败: {_key_lines(status.stderr)}")
+        if not status.stdout.strip():
+            break
+        add = run_git(worktree_path, "add", "-A", timeout=120)
+        if add.returncode != 0:
+            raise fail(f"git add -A 失败: {_key_lines(add.stderr)}")
+        # git 身份缺失时 -c 兜底（只补缺失项，不覆盖已有配置）
+        ident = []
+        if not _git_out(worktree_path, "config", "--get", "user.name", timeout=15):
+            ident += ["-c", "user.name=Pixel Office"]
+        if not _git_out(worktree_path, "config", "--get", "user.email", timeout=15):
+            ident += ["-c", "user.email=office@localhost"]
+        commit = run_cmd(["git", "-C", worktree_path, *ident, "commit", "-m",
+                          f"office task {task_id}: {first_line}"], timeout=120)
+        if commit.returncode != 0:
+            raise fail("git commit 失败（任务未上报完成，修好后重试 complete）: "
+                       + (_key_lines(commit.stderr) or _key_lines(commit.stdout)))
+        committed = True
+    else:
+        raise fail("commit 后工作区仍有未提交改动（疑似 hook 反复改文件），任务未上报完成，请人工核查。")
+
+    # diff：以领任务时记录的 base_commit 为准（base 分支后续推进也不影响），
+    # 三点 diff 取 merge-base；无 base_commit 时退回 base_branch。
+    base_ref = ""
+    if base_commit and _git_out(worktree_path, "rev-parse", "--verify", "--quiet",
+                                f"{base_commit}^{{commit}}", timeout=15):
+        base_ref = base_commit
+    elif base_branch and _git_out(worktree_path, "rev-parse", "--verify", "--quiet",
+                                  f"{base_branch}^{{commit}}", timeout=15):
+        base_ref = base_branch
+    if base_ref:
+        rng = f"{base_ref}...HEAD"
+        stat = run_git(worktree_path, "diff", rng, "--stat", timeout=60)
+        names = run_git(worktree_path, "diff", rng, "--name-only", timeout=60)
+        full = run_git(worktree_path, "diff", rng, timeout=60)
+        for label, r in (("--stat", stat), ("--name-only", names), ("全文", full)):
+            if r.returncode != 0:
+                raise fail(f"git diff {rng} {label} 失败: {_key_lines(r.stderr)}")
+        diff_stat = stat.stdout.strip() or "（无文件变更）"
+        changed = [ln.strip() for ln in names.stdout.splitlines() if ln.strip()]
+        diff_text = full.stdout
+        if len(diff_text) > 100000:
+            marker = f"\n...[diff 已截断，原文共 {len(diff_text)} 字符，仅上报前 100000 字符]"
+            diff_text = diff_text[:100000 - len(marker)] + marker
+    else:
+        diff_stat, changed, diff_text = "（无 base 记录，无法计算 diff）", [], ""
+
+    # PR：手动 --pr-url 优先；create_pr=true 才自动 push+gh 建 PR（已预批准）
+    pr_url = (manual_pr_url or "").strip()
+    pr_note = ""
+    if pr_url:
+        if not re.match(r"https?://\S+$", pr_url):
+            raise fail(f"--pr-url 不是合法 URL: {pr_url}")
+    elif create_pr:
+        pr_url, pr_note = _push_and_create_pr(worktree_path, branch, base_branch,
+                                              stored, summary, task_id)
+    return {"diff_stat": diff_stat, "changed_files": changed, "diff_text": diff_text,
+            "branch": branch, "worktree_path": worktree_path,
+            "pr_url": pr_url, "pr_note": pr_note, "committed": committed}
+
+
+def _push_and_create_pr(worktree_path, branch, base_branch, stored, summary, task_id):
+    """push -u origin <branch> 后 gh pr create；任一步失败返回 ("", pr_note 降级原因)。"""
+    remote = run_git(worktree_path, "remote", "get-url", "origin", timeout=15)
+    if remote.returncode != 0:
+        return "", ("create_pr 降级：仓库无 origin remote，未 push、未建 PR"
+                    f"（分支 {branch} 与 worktree {worktree_path} 已保留在本地，控制台可清理/人工处理）。"
+                    f"git remote 报错: {_key_lines(remote.stderr) or '无输出'}")
+    push = run_git(worktree_path, "push", "-u", "origin", branch, timeout=180)
+    if push.returncode != 0:
+        return "", (f"create_pr 降级：git push -u origin {branch} 失败，未建 PR"
+                    f"（本地分支与 worktree 已保留）。push 报错: "
+                    f"{_key_lines(push.stderr) or _key_lines(push.stdout) or '无输出'}")
+    if not shutil.which("gh"):
+        return "", (f"create_pr 降级：分支 {branch} 已 push 到 origin，但本机未安装 gh CLI，"
+                    "未建 PR；可人工在仓库页面用该分支创建 PR。")
+    prompt_first = ((stored.get("prompt") or "").strip().splitlines() or [""])[0].strip()
+    summary_first = ((summary or "").strip().splitlines() or [""])[0].strip()
+    title = (prompt_first or summary_first or f"office task {task_id}")[:80]
+    body = f"{summary}\n\n任务ID: {task_id}"
+    argv = ["gh", "pr", "create", "--title", title, "--body", body, "--head", branch]
+    if base_branch:
+        argv += ["--base", base_branch]
+    gh = run_cmd(argv, cwd=worktree_path, timeout=120)
+    output = (gh.stdout or "") + "\n" + (gh.stderr or "")
+    m = re.search(r"https?://\S+/pull/\d+", output)
+    if gh.returncode == 0 and m:
+        return m.group(0), ""
+    if m:  # 如 PR 已存在：报错里带已有 PR 链接，是真实 PR，可上报
+        return m.group(0), (f"gh pr create 未新建 PR（疑似已存在），已上报已有 PR 链接。"
+                            f"gh 输出: {_key_lines(output)}")
+    if gh.returncode == 0:
+        return "", (f"create_pr 降级：分支 {branch} 已 push，gh pr create 返回成功但未解析到 PR URL，"
+                    f"不假装已建 PR，请人工核查。gh 输出: {_key_lines(output) or '无输出'}")
+    return "", (f"create_pr 降级：分支 {branch} 已 push 到 origin，但 gh pr create 失败"
+                f"（gh 未登录/无权限/无默认仓库等），未建 PR。gh 报错: "
+                f"{_key_lines(output) or '无输出'}")
+
+
 def cmd_finish(args, success):
     cfg = load_config()
     tool, agent, err = require_agent(cfg, args.tool)
@@ -786,21 +1202,62 @@ def cmd_finish(args, success):
                    EXIT_INVALID)
     if not success and not reason:
         reason = summary
-    cwd = args.cwd or current.get("cwd") or os.getcwd()
-    if not cwd_in_roots(cwd, agent.get("roots")):
+    # 隔离信息以 current-task 文件为准，config 的 current_task 双写兜底
+    stored = load_current_task_file(tool, task_id)
+    iso = {}
+    if (stored.get("isolation") or current.get("isolation") or "") == "worktree":
+        iso = {k: (stored.get(k) if stored.get(k) not in (None, "") else current.get(k))
+               for k in ("isolation", "original_cwd", "branch", "worktree_path",
+                         "base_branch", "base_commit", "create_pr", "prompt", "cwd")}
+        iso["create_pr"] = bool(stored.get("create_pr", current.get("create_pr")))
+    cwd = (args.cwd or (current.get("cwd") if str(current.get("id") or "") == str(task_id) else None)
+           or iso.get("cwd") or os.getcwd())
+    if iso:
+        # worktree 在仓库根同级、通常不在白名单内：原目录在白名单内即放行，
+        # 或 cwd 本身在白名单/worktree 内。
+        wt = iso.get("worktree_path") or ""
+        allowed = (cwd_in_roots(cwd, agent.get("roots"))
+                   or (iso.get("original_cwd") and cwd_in_roots(iso["original_cwd"], agent.get("roots")))
+                   or (wt and cwd_in_roots(cwd, [wt])))
+        if not allowed:
+            return out({"ok": False, "error": f"隔离任务原目录 {iso.get('original_cwd')} 与工作目录 {cwd} "
+                        f"都不在 join 时声明的白名单 {agent.get('roots')} 内，拒绝上报"}, EXIT_INVALID)
+    elif not cwd_in_roots(cwd, agent.get("roots")):
         return out({"ok": False, "error": f"任务目录 {cwd} 不在 join 时声明的白名单 {agent.get('roots')} 内，拒绝上报完成"}, EXIT_INVALID)
-    diff, changed = git_report(cwd)
-    duration_ms = int((time.time() - current.get("started_at", time.time())) * 1000) if current else 0
     usage, uerr = usage_from_args(args)
     if uerr:
         return out({"ok": False, "error": uerr}, EXIT_INVALID)
+    # 附件先校验存在（隔离收尾有 commit/push 副作用，附件坏时不要先收尾再报错）
+    for fp in getattr(args, "attach", None) or []:
+        if not os.path.isfile(fp):
+            return out({"ok": False, "error": f"附件文件不存在：{fp}。任务尚未上报" +
+                        ("完成" if success else "失败") + "，修好附件后重试同一命令"}, EXIT_INVALID)
+    manual_pr_url = (getattr(args, "pr_url", None) or "").strip()
+    if manual_pr_url and not re.match(r"https?://\S+$", manual_pr_url):
+        return out({"ok": False, "error": f"--pr-url 不是合法 URL: {manual_pr_url}"}, EXIT_INVALID)
+    iso_result = None
+    if iso and success:
+        try:
+            iso_result = finalize_worktree(task_id, iso, summary, manual_pr_url)
+        except IsolationError as e:
+            return out({"ok": False, "error": e.message, "branch": e.branch,
+                        "worktree_path": e.worktree_path}, EXIT_ERR)
+        diff, changed = iso_result["diff_stat"], iso_result["changed_files"]
+    else:
+        diff, changed = git_report(cwd)
+    duration_ms = int((time.time() - current.get("started_at", time.time())) * 1000) if current else 0
     uploaded, aerr = upload_attachments(cfg, agent, task_id, getattr(args, "attach", None))
     if aerr:
         return out({"ok": False, "error": aerr + "。任务尚未上报" +
                     ("完成" if success else "失败") + "，修好附件后重试同一命令"}, EXIT_INVALID)
     body = {"task_id": task_id, "final_output": summary if success else (summary or reason),
             "reason": reason,
-            "diff_stat": diff, "changed_files": changed, "duration_ms": duration_ms}
+            "diff_stat": diff, "changed_files": changed, "duration_ms": duration_ms,
+            "branch": (iso_result or {}).get("branch") or iso.get("branch") or "",
+            "worktree_path": (iso_result or {}).get("worktree_path") or iso.get("worktree_path") or "",
+            "pr_url": (iso_result or {}).get("pr_url") or manual_pr_url or "",
+            "pr_note": (iso_result or {}).get("pr_note") or "",
+            "diff_text": (iso_result or {}).get("diff_text") or ""}
     if usage:
         body["usage"] = usage
     try:
@@ -813,6 +1270,8 @@ def cmd_finish(args, success):
     agent.pop("current_task", None)
     save_config(cfg)
     return out({"ok": True, "task_id": task_id, "changed_files": changed, "diff_stat": diff,
+                **({"branch": body["branch"], "worktree_path": body["worktree_path"],
+                    "pr_url": body["pr_url"], "pr_note": body["pr_note"]} if iso or manual_pr_url else {}),
                 **({"attachments": uploaded} if uploaded else {}),
                 "next_action": "立即再次运行 serve，持续前台领活",
                 "message": "已上报" + ("完成" if success else "失败") +
@@ -981,6 +1440,7 @@ def main(argv=None):
     p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary（中文长结果优先用这个）")
     p.add_argument("--attach", action="append", metavar="文件",
                    help="随完成上报产物文件（可多次）：生成的报告/图片/数据文件 attach 上报，不要只报路径")
+    p.add_argument("--pr-url", help="已手动创建的 PR 链接（隔离任务优先于 create_pr 自动建 PR，不再重复 push/建 PR）")
     add_usage_args(p)
 
     p = sub.add_parser("fail", help="上报任务失败（--reason 必填失败原因）")
