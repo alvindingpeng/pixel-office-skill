@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import uuid
 import urllib.request
 
 EXIT_OK, EXIT_ERR, EXIT_TIMEOUT, EXIT_UNPAIRED, EXIT_REJECTED, EXIT_INVALID = 0, 1, 2, 3, 4, 5
@@ -43,8 +44,43 @@ def current_task_path(tool):
     return os.path.join(home_dir(), f"current-task-{tool}.json")
 
 
+def download_input_attachments(cfg, agent, task):
+    """领任务时自动下载控制台下发的输入附件到 ~/.pixel-office/attachments/<task_id>/，
+    返回本地清单 [{name,path,size}]（失败条目带 error，不阻断领活）。"""
+    atts = [a for a in (task.get("attachments") or []) if a.get("direction") == "input"]
+    if not atts:
+        return []
+    dest_dir = os.path.join(home_dir(), "attachments", task["id"])
+    out_list = []
+    used = set()
+    for a in atts:
+        name = os.path.basename((a.get("name") or "file").replace("\\", "/")) or "file"
+        base, ext = os.path.splitext(name)
+        candidate, i = name, 1
+        while candidate in used:
+            i += 1
+            candidate = f"{base}-{i}{ext}"
+        used.add(candidate)
+        entry = {"name": a.get("name"), "size": a.get("size")}
+        try:
+            data = hub_download(cfg, f"/api/skill/attachments/{task['id']}/{a['id']}",
+                                token=agent.get("token"))
+            os.makedirs(dest_dir, exist_ok=True)
+            path = os.path.join(dest_dir, candidate)
+            with open(path, "wb") as f:
+                f.write(data)
+            entry["path"] = path
+        except Exception as e:  # 下载失败不阻断领活，清单里标 error 让 agent 知道
+            entry["error"] = str(getattr(e, "message", e))
+        out_list.append(entry)
+    return out_list
+
+
 def claim_task(cfg, tool, agent, task):
-    """领取任务：保存 current_task，并把任务完整 JSON 以 UTF-8 写文件（prompt/cwd 以文件为准）。"""
+    """领取任务：保存 current_task、下载输入附件，并把任务完整 JSON 以 UTF-8 写文件（prompt/cwd 以文件为准）。"""
+    local_atts = download_input_attachments(cfg, agent, task)
+    if local_atts:
+        task["local_attachments"] = local_atts
     agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
                              "started_at": time.time()}
     cfg.setdefault("agents", {})[tool] = agent
@@ -77,6 +113,10 @@ def task_hint(task):
     if task.get("review_round"):
         hints.append(f"这是第 {task['review_round']} 轮返工任务：prompt 里有评审意见，逐条处理，"
                      "complete 的 summary 说明每条意见如何处理；完成后会再次送评审。")
+    if task.get("local_attachments"):
+        paths = "；".join(a.get("path") or f"{a.get('name')}（下载失败：{a.get('error')}）"
+                          for a in task["local_attachments"])
+        hints.append(f"本任务带 {len(task['local_attachments'])} 个输入附件，已下载到本地：{paths}。先读附件再动手。")
     if task.get("reviewer_machine_id"):
         hints.append("本任务配了评审：complete 后会自动生成评审任务，评审通过才算最终完成；"
                      "summary 与 diff 要让评审者能核查。")
@@ -162,6 +202,91 @@ def hub_request(cfg, method, path, body=None, token=None, timeout=30):
             last_err = e
             continue
     raise HubError(0, f"所有 Hub 入口都连不上: {last_err}")
+
+
+def hub_upload(cfg, path, file_paths, token=None, timeout=120):
+    """multipart 上传多个文件（字段名 file）到 Hub，标准库手拼 body。"""
+    boundary = "----pixel-office-" + uuid.uuid4().hex
+    chunks = []
+    for fp in file_paths:
+        with open(fp, "rb") as f:
+            data = f.read()
+        filename = os.path.basename(fp).replace('"', "_")
+        chunks.append((f"--{boundary}\r\n"
+                       f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                       "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8"))
+        chunks.append(data)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+    urls = cfg.get("hub_urls") or []
+    if not urls:
+        raise HubError(0, "未配置 Hub 地址，请先 join")
+    last_err = None
+    for base in urls:
+        req = urllib.request.Request(
+            base.rstrip("/") + path, method="POST", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                     **({"Authorization": "Bearer " + token} if token else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(raw).get("error", raw)
+            except ValueError:
+                msg = raw
+            raise HubError(e.code, msg)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+            continue
+    raise HubError(0, f"所有 Hub 入口都连不上: {last_err}")
+
+
+def hub_download(cfg, path, token=None, timeout=120):
+    """从 Hub 下载文件字节（输入附件）。"""
+    urls = cfg.get("hub_urls") or []
+    if not urls:
+        raise HubError(0, "未配置 Hub 地址，请先 join")
+    last_err = None
+    for base in urls:
+        req = urllib.request.Request(
+            base.rstrip("/") + path, method="GET",
+            headers={**({"Authorization": "Bearer " + token} if token else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                msg = json.loads(raw).get("error", raw)
+            except ValueError:
+                msg = raw
+            raise HubError(e.code, msg)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+            continue
+    raise HubError(0, f"所有 Hub 入口都连不上: {last_err}")
+
+
+def upload_attachments(cfg, agent, task_id, paths):
+    """上传产物附件；返回 (已上传清单, error)。文件不存在/超限明确报错。"""
+    if not paths:
+        return [], None
+    if not task_id:
+        return None, "--attach 需要当前任务（先 serve 领任务，或用 --task 指定）"
+    for fp in paths:
+        if not os.path.isfile(fp):
+            return None, f"附件文件不存在：{fp}"
+    try:
+        resp = hub_upload(cfg, f"/api/skill/attachments?task_id={task_id}",
+                          paths, token=agent.get("token"))
+    except HubError as e:
+        return None, f"附件上传失败：{e.message}"
+    except OSError as e:
+        return None, f"附件读取失败：{e}"
+    return resp.get("attachments") or [], None
 
 
 def require_agent(cfg, tool):
@@ -552,13 +677,19 @@ def cmd_report(args):
     text, err = read_text_arg(args.text, getattr(args, "text_file", None), "--text")
     if err:
         return out({"ok": False, "error": err}, EXIT_INVALID)
+    uploaded, aerr = upload_attachments(cfg, agent, task_id, getattr(args, "attach", None))
+    if aerr:
+        return out({"ok": False, "error": aerr}, EXIT_INVALID)
     try:
         hub_request(cfg, "POST", "/api/skill/report",
                     {"task_id": task_id, "kind": args.kind, "status": args.status or "",
                      "text": text}, token=agent["token"])
     except HubError as e:
         return out({"ok": False, "error": e.message}, EXIT_ERR)
-    return out({"ok": True})
+    result = {"ok": True}
+    if uploaded:
+        result["attachments"] = uploaded
+    return out(result)
 
 
 def cmd_request_approval(args):
@@ -663,6 +794,10 @@ def cmd_finish(args, success):
     usage, uerr = usage_from_args(args)
     if uerr:
         return out({"ok": False, "error": uerr}, EXIT_INVALID)
+    uploaded, aerr = upload_attachments(cfg, agent, task_id, getattr(args, "attach", None))
+    if aerr:
+        return out({"ok": False, "error": aerr + "。任务尚未上报" +
+                    ("完成" if success else "失败") + "，修好附件后重试同一命令"}, EXIT_INVALID)
     body = {"task_id": task_id, "final_output": summary if success else (summary or reason),
             "reason": reason,
             "diff_stat": diff, "changed_files": changed, "duration_ms": duration_ms}
@@ -678,6 +813,7 @@ def cmd_finish(args, success):
     agent.pop("current_task", None)
     save_config(cfg)
     return out({"ok": True, "task_id": task_id, "changed_files": changed, "diff_stat": diff,
+                **({"attachments": uploaded} if uploaded else {}),
                 "next_action": "立即再次运行 serve，持续前台领活",
                 "message": "已上报" + ("完成" if success else "失败") +
                            "。**立即再次 serve 领下一个任务，不要结束会话汇报**；只有用户明确说下线才 leave。"})
@@ -829,6 +965,8 @@ def main(argv=None):
     p.add_argument("--status", choices=["thinking", "working", "waiting_approval", "waiting_subtask", "error", "done", "idle"])
     p.add_argument("--text", default="")
     p.add_argument("--text-file", help="从 UTF-8 文件读 --text（中文内容优先用这个，防终端编码乱码）")
+    p.add_argument("--attach", action="append", metavar="文件",
+                   help="随进度上报产物文件（可多次）：报告/图片/数据文件等 attach 上报，不要只报路径")
     add_usage_args(p)  # 可选累计用量，任务卡实时显示
 
     p = sub.add_parser("request-approval", help="危险动作先请求控制台批准（阻塞等待）")
@@ -841,6 +979,8 @@ def main(argv=None):
     p.add_argument("--tool"); p.add_argument("--task"); p.add_argument("--cwd")
     p.add_argument("--summary", default="", help="任务结果本身（必填，如天气答案，不要只写「已完成」）")
     p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary（中文长结果优先用这个）")
+    p.add_argument("--attach", action="append", metavar="文件",
+                   help="随完成上报产物文件（可多次）：生成的报告/图片/数据文件 attach 上报，不要只报路径")
     add_usage_args(p)
 
     p = sub.add_parser("fail", help="上报任务失败（--reason 必填失败原因）")
@@ -848,6 +988,8 @@ def main(argv=None):
     p.add_argument("--summary", default=""); p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary")
     p.add_argument("--reason", default="", help="失败原因（必填）")
     p.add_argument("--reason-file", help="从 UTF-8 文件读 --reason")
+    p.add_argument("--attach", action="append", metavar="文件",
+                   help="随失败上报证据文件（可多次）：日志/截图等 attach 上报")
     add_usage_args(p)
 
     p = sub.add_parser("handoff", help="把子任务转交给另一台机器/工具（当前任务执行中可用，结果回传 child_results）")

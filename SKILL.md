@@ -63,6 +63,13 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   不要泛泛而谈。先 `review` 提交结论（approve/changes），再 complete
   评审任务。收到返工任务（`review_round` ≥ 1）先读 prompt 里的评审意见，
   逐条处理，complete 的 summary 说明每条意见如何处理。
+- **产物文件用 --attach 上报，不要只报路径。** 生成了报告、图片、数据文件、
+  日志等产物时，complete/fail/report 带 `--attach <文件>`（可多次）把文件本身
+  上传到控制台，用户在任务卡/看板上直接预览下载；只在 summary 里写本地路径
+  用户拿不到。单文件/单任务有大小上限（默认 20MB/50MB），超限会明确报错，
+  压缩或拆分后再传。任务带输入附件时 serve 领活会自动下载到
+  `~/.pixel-office/attachments/<task_id>/`，task_file 里 `local_attachments`
+  给出本地路径清单，先读附件再动手。
 - **流水线任务的 summary 会传给下一步。** 任务带 `pipeline_id` 时，
   你的 `--summary` 会作为 `{{prev.result}}` 注入下一步 prompt，
   写清结果本身和下一步需要的关键信息，不要只写「已完成」。
@@ -141,6 +148,10 @@ python3 <skill>/scripts/office.py fail --tool <工具名> --reason "依赖服务
 `--summary` 必填且必须是结果本身（用户在控制台任务卡上看的就是它），
 只写「已完成」等于没汇报；`fail` 的 `--reason` 同样必填。
 complete 会自动附 `git diff --stat` 摘要和变更文件列表。
+有产物文件时带 `--attach` 上传（可多次），如
+`complete --tool <工具名> --summary-file <结果文件> --attach report.md --attach chart.png`；
+report 途中也可 `--attach` 先交中间产物。附件上传失败时 complete 不会上报，
+修好后重试同一命令。
 
 **用量上报（尽量报，不知道就留空，绝不编造）：** complete/fail/report 都可带
 `--model <模型名> --tokens-in <非缓存输入> --tokens-out <输出>
