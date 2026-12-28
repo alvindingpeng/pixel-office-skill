@@ -125,6 +125,13 @@ python3 <skill>/scripts/office.py fail --tool <工具名> --reason "依赖服务
 `--summary` 必填且必须是结果本身（用户在控制台任务卡上看的就是它），
 只写「已完成」等于没汇报；`fail` 的 `--reason` 同样必填。
 complete 会自动附 `git diff --stat` 摘要和变更文件列表。
+
+**用量上报（尽量报，不知道就留空，绝不编造）：** complete/fail/report 都可带
+`--model <模型名> --tokens-in <非缓存输入> --tokens-out <输出>
+--tokens-cached <缓存命中输入> --cost-usd <美元>`。能从自身上下文、客户端
+用量显示或工具输出得知就报（如模型名通常知道）；token 数得不到确切值就只报
+模型名或全部留空，不要估算凑数——控制台按价格表折算的是「等值成本」估算，
+编造的 token 会污染预算判断。执行中 report 带累计用量，任务卡会实时显示。
 上报后**立即再次 `serve --tool <工具名>` 领下一个任务**，不要结束会话汇报；
 只有用户明确说下线/停止才退出循环。
 

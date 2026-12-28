@@ -490,6 +490,35 @@ def cmd_serve(args):
                                    "complete/fail 上报后立即再次运行 serve 领下一个，不要结束会话。"})
 
 
+def usage_from_args(args):
+    """可选用量上报：能从自身上下文/工具输出得知才填，不知道留空不要编造。
+    tokens-in 为非缓存输入，tokens-cached 为缓存命中输入（不重叠）。"""
+    usage = {}
+    if getattr(args, "model", None):
+        usage["model"] = args.model
+    for attr, key in (("tokens_in", "tokens_in"), ("tokens_out", "tokens_out"),
+                      ("tokens_cached", "tokens_cached")):
+        v = getattr(args, attr, None)
+        if v is not None:
+            if v < 0:
+                return None, f"--{attr.replace('_', '-')} 不能为负数"
+            usage[key] = v
+    cost = getattr(args, "cost_usd", None)
+    if cost is not None:
+        if cost < 0:
+            return None, "--cost-usd 不能为负数"
+        usage["cost_usd"] = cost
+    return (usage or None), None
+
+
+def add_usage_args(p):
+    p.add_argument("--model", help="本任务用的模型名（可选，如 claude-sonnet-4-5 / gpt-5-codex）")
+    p.add_argument("--tokens-in", type=int, help="非缓存输入 token 数（可选，不知道就不要填，不要编造）")
+    p.add_argument("--tokens-out", type=int, help="输出 token 数（可选）")
+    p.add_argument("--tokens-cached", type=int, help="缓存命中输入 token 数（可选）")
+    p.add_argument("--cost-usd", type=float, help="本任务成本美元（可选，有真实值才填）")
+
+
 def cmd_report(args):
     cfg = load_config()
     tool, agent, err = require_agent(cfg, args.tool)
@@ -607,9 +636,14 @@ def cmd_finish(args, success):
         return out({"ok": False, "error": f"任务目录 {cwd} 不在 join 时声明的白名单 {agent.get('roots')} 内，拒绝上报完成"}, EXIT_INVALID)
     diff, changed = git_report(cwd)
     duration_ms = int((time.time() - current.get("started_at", time.time())) * 1000) if current else 0
+    usage, uerr = usage_from_args(args)
+    if uerr:
+        return out({"ok": False, "error": uerr}, EXIT_INVALID)
     body = {"task_id": task_id, "final_output": summary if success else (summary or reason),
             "reason": reason,
             "diff_stat": diff, "changed_files": changed, "duration_ms": duration_ms}
+    if usage:
+        body["usage"] = usage
     try:
         hub_request(cfg, "POST", "/api/skill/complete" if success else "/api/skill/fail",
                     body, token=agent["token"])
@@ -694,6 +728,7 @@ def main(argv=None):
     p.add_argument("--status", choices=["thinking", "working", "waiting_approval", "error", "done", "idle"])
     p.add_argument("--text", default="")
     p.add_argument("--text-file", help="从 UTF-8 文件读 --text（中文内容优先用这个，防终端编码乱码）")
+    add_usage_args(p)  # 可选累计用量，任务卡实时显示
 
     p = sub.add_parser("request-approval", help="危险动作先请求控制台批准（阻塞等待）")
     p.add_argument("--tool"); p.add_argument("--task")
@@ -705,12 +740,14 @@ def main(argv=None):
     p.add_argument("--tool"); p.add_argument("--task"); p.add_argument("--cwd")
     p.add_argument("--summary", default="", help="任务结果本身（必填，如天气答案，不要只写「已完成」）")
     p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary（中文长结果优先用这个）")
+    add_usage_args(p)
 
     p = sub.add_parser("fail", help="上报任务失败（--reason 必填失败原因）")
     p.add_argument("--tool"); p.add_argument("--task"); p.add_argument("--cwd")
     p.add_argument("--summary", default=""); p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary")
     p.add_argument("--reason", default="", help="失败原因（必填）")
     p.add_argument("--reason-file", help="从 UTF-8 文件读 --reason")
+    add_usage_args(p)
 
     p = sub.add_parser("leave", help="下线")
     p.add_argument("--tool")
