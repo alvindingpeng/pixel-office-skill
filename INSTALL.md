@@ -74,3 +74,58 @@ Windows 把 `~` 换成用户目录，如 `C:\Users\<你>\.claude\skills\pixel-of
 里填自己的对外地址与技能仓库（可 fork 本仓库后填 fork 地址），
 向导生成的指令就会自动指向你的服务器，技能本身不用改。
 换服务器时让 agent 用新指令重新 join 即可，旧令牌在原控制台吊销。
+
+## 本地活动上报（手动 activity / 钩子自动上报）
+
+控制台派活之外，用户在本地会话直接交代的任务也可以上报到工位
+（小人显示忙碌+任务标题）。前提：该工具已 join 上线
+（`~/.pixel-office/config.json` 里有令牌），未 join 时 activity 会报错提示先 join。
+
+手动上报（任何工具都能用）：
+
+```bash
+python3 <技能目录>/scripts/office.py activity --tool claude --state working --title "修复登录页报错"
+python3 <技能目录>/scripts/office.py activity --tool claude --state idle   # 结束/等用户时，别忘记
+```
+
+`working` 必须带 `--title`（一句话摘要，截断 120 字；中文可用 `--title-file` 传 UTF-8 文件），
+`--project <目录>` 可选（默认当前目录），`--detail-file` 可带补充摘要。
+只上报标题摘要，不上报对话全文/代码/密钥。
+
+### 钩子自动上报（推荐，装一次）
+
+```bash
+python3 <技能目录>/scripts/office.py install-hooks --tool claude    # 安装
+python3 <技能目录>/scripts/office.py install-hooks --tool claude --uninstall  # 卸载
+```
+
+install-hooks 把钩子写进对应客户端的用户级配置：每轮用户提交任务时自动上报
+`working`（标题取 prompt 前 60 字——注意这段摘录会发到 Hub，介意就别装钩子、改手动上报），
+一轮结束自动上报 `idle`。写入前自动备份原配置为 `<配置文件>.bak-<时间>`，
+幂等（重复运行不重复添加；技能搬家/更新后重跑会更新脚本路径），
+保留配置里的其他设置与已有钩子；`--uninstall` 只移除本技能写入的条目。
+钩子命令本身快速返回、失败静默（Hub 不通/未 join 都不阻塞 agent）。
+
+各工具钩子支持情况（2026-12-28 查各官方文档；未真机逐个验证，以客户端实际版本为准）：
+
+| 工具 | 钩子机制 | 配置文件（用户级） | 开始/结束事件 | install-hooks |
+|---|---|---|---|---|
+| Claude Code | 官方 hooks，stdin 传 JSON（`prompt`/`cwd` 字段） | `~/.claude/settings.json` | `UserPromptSubmit` / `Stop` | ✅ `--tool claude` |
+| Codex | 官方 hooks（默认开）+ `notify` 程序（仅回合结束） | `~/.codex/hooks.json`（或 `$CODEX_HOME/hooks.json`） | `UserPromptSubmit` / `Stop` | ✅ `--tool codex`，装完须在 CLI 里 `/hooks` 审查信任新钩子才生效 |
+| WorkBuddy（桌面版） | 与 Claude Code 同构的 hooks（同源 CodeBuddy CLI 官方文档有载；桌面版为社区实测、非官方承诺） | `~/.workbuddy/settings.json` | `UserPromptSubmit` / `Stop` | ✅ `--tool workbuddy`，改配置后须完全重启客户端 |
+| CodeBuddy CLI | 官方 hooks（Beta），Claude 同构 | `~/.codebuddy/settings.json` | `UserPromptSubmit` / `Stop` | ✅ `--tool codebuddy` |
+| Qwen Code | 官方 hooks，Claude 同构 | `~/.qwen/settings.json` | `UserPromptSubmit` / `Stop` | ✅ `--tool qwen` |
+| Gemini CLI | 官方 hooks，事件名不同、timeout 单位毫秒 | `~/.gemini/settings.json` | `BeforeAgent` / `AfterAgent` | ✅ `--tool gemini` |
+| Cursor | 官方 hooks，扁平条目 | `~/.cursor/hooks.json` | `beforeSubmitPrompt` / `stop` | ✅ `--tool cursor` |
+| Antigravity | 官方 hooks.json（命名组）；无 prompt 提交事件 | `~/.gemini/config/hooks.json` | `PreInvocation`（每次调模型前，一轮可多次）/ `Stop` | ✅ `--tool antigravity` |
+| 其他工具 | 未查证/无钩子 | — | — | ❌ install-hooks 会明确报错；用手动 `activity`，或靠 Bridge watch 监测本地会话 |
+
+说明：
+
+- Codex 另有 `notify` 机制（`~/.codex/config.toml` 顶层 `notify = [...]`，仅
+  `agent-turn-complete` 一个事件、JSON 以命令行参数传入、只能配一个程序）。
+  本技能不用它装钩子（没有「开始」事件、且会占用用户唯一的 notify 位），
+  用官方 hooks 实现开始+结束双向报；`office.py hook` 本身兼容 notify 的参数传 JSON 方式。
+- 装了钩子就不要再手动 activity，避免重复上报互相覆盖；手动上报适合没装钩子的工具。
+- 钩子命令里写的是安装时本技能 `scripts/office.py` 的绝对路径与当前 Python 解释器；
+  技能目录搬家或换 Python 后重跑一次 `install-hooks` 更新路径即可。

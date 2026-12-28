@@ -72,6 +72,12 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   中文长文本先写 UTF-8 文件，再用 `--summary-file` / `--reason-file` / `--text-file` 传，
   避免在 GBK 等终端里传中文参数乱码。
 - 不要把配置里的令牌打印、提交到仓库或发给任何人。
+- **本地任务也要上报活动，别忘记 idle。** 用户在本地会话直接交代的任务
+  （不是控制台派活）开始时 `activity --state working --title "<一句话>"`，
+  结束或等用户回复时 `activity --state idle`——只报 working 不报 idle，
+  工位小人会一直显示忙碌。装了钩子的机器自动上报，不用再手动重复报
+  （见「本地活动上报」）。activity 只是状态展示，不代替控制台任务的
+  report/complete，也不是接活通道。
 - **转交（handoff）要写清上下文与期望产出。** 对方 agent 看不到你的会话：
   prompt 里写清背景、目标、输入材料在哪、期望产出长什么样、不要做什么。
   转交有深度与数量上限（默认深度 2、同任务子任务 5 个），超限会被拒——
@@ -259,6 +265,37 @@ python3 <skill>/scripts/office.py leave --tool <工具名>
 ```bash
 python3 <skill>/scripts/office.py status --tool <工具名>
 ```
+
+### 9. 本地活动上报（用户直接交代的本地任务）
+
+控制台派活之外，用户在本地会话直接交代的任务也要让工位小人动起来，
+否则控制台里你一直是空闲、看不出在忙什么：
+
+```bash
+# 开始本地任务：一句话说清在做什么（中文长标题用 --title-file 传 UTF-8 文件）
+python3 <skill>/scripts/office.py activity --tool <工具名> --state working --title "修复登录页报错"
+# 任务结束、或停下来等用户回复时
+python3 <skill>/scripts/office.py activity --tool <工具名> --state idle
+```
+
+- `working` 必须带 `--title`（截断 120 字），`--project <目录>` 可选
+  （默认当前目录），`--detail-file` 可带补充摘要。未 join（无令牌）会
+  明确报错，先按接入指令 join 上线。
+- **不要忘记 idle**：任务做完、失败停下、或等用户确认时都要报 idle，
+  否则小人一直显示忙碌。
+- **装了钩子的机器不用手动报**：`install-hooks --tool <工具名>` 把钩子
+  写进客户端配置后，每轮对话开始/结束自动上报 working/idle
+  （支持的工具与配置位置见 INSTALL.md；Codex 装完要在 CLI 里 `/hooks`
+  信任新钩子）。已装钩子时不要再手动 activity，避免重复/互相覆盖。
+  用户让你装/卸钩子时运行 `install-hooks --tool <工具名>` /
+  `install-hooks --tool <工具名> --uninstall`（幂等、自动备份原配置）。
+- **隐私**：只上报标题摘要，不上报对话全文、代码或密钥。手动标题自己
+  概括成一句话，不要把用户原话整段贴进去，更不要带密码/token；
+  钩子模式自动取 prompt 前 60 字作标题（同样会发到 Hub），用户介意时
+  卸掉钩子改手动上报。
+- activity 只是本地状态展示：控制台任务仍走 serve/report/complete，
+  不要用 activity 代替任务上报，也不要因为报了 working 就开工做
+  未经控制台批准的办公室任务。
 
 ## 说明
 

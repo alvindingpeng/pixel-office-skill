@@ -2,17 +2,21 @@
 """pixel-office 技能脚本：让 agent 客户端（Codex/Claude/Qoder/Qwen）接入像素办公室控制台。
 
 Python 3 标准库单文件，跨 Mac/Windows/Linux，零依赖。
-子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / handoff / review / complete / fail / leave / status
+子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / handoff / review / complete / fail / leave / status /
+activity（本地活动上报：用户直接交代的本地任务 working/idle）/ hook（供客户端钩子调用，失败静默）/
+install-hooks（把钩子写入各客户端配置，--uninstall 移除）
 isolation=worktree 任务：领活时自动建/复用 git worktree（office/<短id> 分支）并改写 cwd，
 失败直接 fail 上报不退回原目录；complete 自动 commit+diff，create_pr 时 push 并 gh 建 PR（失败写 pr_note 降级）。
 退出码：0 成功；1 其他错误；2 超时/无任务；3 未配对；4 审批被拒；5 本地校验失败。
 所有输出为 JSON（给 agent 读），不要把令牌打印给用户或写进代码仓库。
 """
 import argparse
+import copy
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -1345,6 +1349,363 @@ def cmd_review(args):
     return out({"ok": True, **resp, "message": msg})
 
 
+# ---------- 本地活动上报（activity / hook / install-hooks） ----------
+#
+# 用户在本地会话直接交代的任务（非控制台派活）也要让工位小人动起来：
+# 手动 activity 上报 working/idle，或装客户端钩子（UserPromptSubmit/Stop 等）
+# 自动上报。只报标题摘要（钩子取 prompt 前 60 字），不报对话全文。
+
+ACTIVITY_TITLE_MAX = 120
+HOOK_TITLE_MAX = 60
+
+
+def post_activity(cfg, tool, agent, state, title, detail, project, source, timeout_total=10):
+    """POST /api/skill/activity，鉴权同其他 skill 接口（机器令牌 Bearer）。
+
+    timeout_total 是全部 Hub 入口合计的时间预算（钩子模式 3 秒），
+    按入口数均分，避免多入口故障切换把钩子拖久。
+    """
+    urls = cfg.get("hub_urls") or []
+    per_url = max(0.5, timeout_total / max(1, len(urls)))
+    body = {"tool": tool, "state": state, "title": (title or "")[:ACTIVITY_TITLE_MAX],
+            "detail": (detail or "")[:1000], "project": project or "", "source": source}
+    return hub_request(cfg, "POST", "/api/skill/activity", body,
+                       token=agent.get("token"), timeout=per_url)
+
+
+def cmd_activity(args):
+    title, err = read_text_arg(args.title, getattr(args, "title_file", None), "--title")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    detail, err = read_text_arg(getattr(args, "detail", ""), getattr(args, "detail_file", None), "--detail")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    title = " ".join((title or "").split())[:ACTIVITY_TITLE_MAX]
+    if args.state == "working" and not title:
+        return out({"ok": False, "error": "activity --state working 必须带 --title（一句话说清在做什么，"
+                    "中文可用 --title-file 传 UTF-8 文件）"}, EXIT_INVALID)
+    cfg = load_config()
+    tool, agent, err = require_agent(cfg, args.tool)
+    if err is not None:
+        return err
+    project = (args.project or "").strip() or os.getcwd()
+    try:
+        resp = post_activity(cfg, tool, agent, args.state, title, detail, project, args.source)
+    except HubError as e:
+        if e.status in (401, 403):
+            return out({"ok": False, "error": f"令牌失效（{e.message}），请先重新 join 上线后再上报本地活动"},
+                       EXIT_UNPAIRED)
+        return out({"ok": False, "error": e.message}, EXIT_ERR)
+    result = {"ok": True, "tool": tool, "state": args.state, "title": title,
+              "project": project, "source": args.source}
+    if resp:
+        result["hub"] = resp
+    return out(result)
+
+
+def _prompt_text_from_value(value):
+    """从钩子 JSON 的某个字段值里提取 prompt 文本（字符串/列表/嵌套 dict 容错）。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        for item in value:
+            text = _prompt_text_from_value(item)
+            if text:
+                return text
+        return ""
+    if isinstance(value, dict):
+        for key in ("prompt", "text", "content", "message", "input"):
+            text = _prompt_text_from_value(value.get(key))
+            if text:
+                return text
+    return ""
+
+
+def extract_hook_prompt(payload):
+    """容错提取 prompt：各客户端字段名不一（prompt/user_prompt/lastUserInput/
+    input-messages 等），取不到返回空串，调用方用「本地任务」兜底。"""
+    if not isinstance(payload, dict):
+        return ""
+    keys = ("prompt", "user_prompt", "userPrompt", "lastUserInput", "last_user_input",
+            "input-messages", "input_messages", "inputMessages", "message", "input", "text")
+    for key in keys:
+        text = _prompt_text_from_value(payload.get(key))
+        if text.strip():
+            return text
+    for nest_key in ("data", "event", "payload"):
+        nested = payload.get(nest_key)
+        if isinstance(nested, dict):
+            text = extract_hook_prompt(nested)
+            if text.strip():
+                return text
+    return ""
+
+
+def extract_hook_project(payload):
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("cwd", "project_dir", "projectDir", "workspace", "workspace_root"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    roots = payload.get("workspace_roots") or payload.get("workspaceRoots")
+    if isinstance(roots, list):
+        for root in roots:
+            if isinstance(root, str) and root.strip():
+                return root.strip()
+    return ""
+
+
+def cmd_hook(args):
+    """供客户端钩子调用：hook --tool claude --event prompt|stop，stdin 读钩子 JSON。
+
+    铁则：快速返回、任何失败都静默退出 0，绝不阻塞 agent、绝不向 stdout 输出
+    会被客户端当上下文/决策的文本（只输出 {}，各客户端都视为无决策放行）。
+    Codex notify 把事件 JSON 作为最后一个命令行参数传入，也兼容（位置参数 payload）。
+    """
+    try:
+        raw = ""
+        if getattr(args, "payload", None):
+            raw = args.payload
+        else:
+            try:
+                raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+            except Exception:
+                raw = ""
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        cfg = load_config()
+        tool, agent = pick_agent(cfg, (args.tool or "").strip().lower())
+        if agent and agent.get("token") and not agent.get("left"):
+            if args.event == "prompt":
+                prompt = " ".join(extract_hook_prompt(payload).split())
+                title = prompt[:HOOK_TITLE_MAX] or "本地任务"
+                state = "working"
+            else:
+                title, state = "", "idle"
+            project = extract_hook_project(payload) or os.getcwd()
+            post_activity(cfg, tool, agent, state, title, "", project, "hook", timeout_total=3)
+    except Exception:
+        pass  # 钩子失败静默：未 join/Hub 不通/超时都不许影响 agent 本身
+    print("{}")
+    return EXIT_OK
+
+
+# 各客户端钩子配置（2026-12-28 查官方文档，详见 INSTALL.md 支持表）：
+# style=settings：settings.json 的 hooks -> 事件 -> [{hooks:[handler]}]（Claude 同构系）
+# style=cursor：~/.cursor/hooks.json，hooks -> 事件 -> [handler]（扁平）
+# style=antigravity：hooks.json 顶层命名组 -> 事件 -> [handler]
+HOOK_TOOL_SPECS = {
+    "claude": {"style": "settings", "path": ("~", ".claude", "settings.json"),
+               "events": {"prompt": "UserPromptSubmit", "stop": "Stop"}, "timeout": 10},
+    "codex": {"style": "settings", "path": ("~", ".codex", "hooks.json"),
+              "env_home": "CODEX_HOME", "env_file": "hooks.json",
+              "events": {"prompt": "UserPromptSubmit", "stop": "Stop"}, "timeout": 10},
+    "codebuddy": {"style": "settings", "path": ("~", ".codebuddy", "settings.json"),
+                  "events": {"prompt": "UserPromptSubmit", "stop": "Stop"}, "timeout": 10},
+    "workbuddy": {"style": "settings", "path": ("~", ".workbuddy", "settings.json"),
+                  "events": {"prompt": "UserPromptSubmit", "stop": "Stop"}, "timeout": 10},
+    "qwen": {"style": "settings", "path": ("~", ".qwen", "settings.json"),
+             "events": {"prompt": "UserPromptSubmit", "stop": "Stop"}, "timeout": 10},
+    # Gemini CLI 事件名不同、timeout 单位是毫秒
+    "gemini": {"style": "settings", "path": ("~", ".gemini", "settings.json"),
+               "events": {"prompt": "BeforeAgent", "stop": "AfterAgent"}, "timeout": 10000},
+    "cursor": {"style": "cursor", "path": ("~", ".cursor", "hooks.json"),
+               "events": {"prompt": "beforeSubmitPrompt", "stop": "stop"}, "timeout": 10},
+    # Antigravity 无 prompt-submit 事件：PreInvocation 在每次调用模型前触发
+    # （一轮可能多次，重复 working 上报无害），Stop 在一轮结束时触发
+    "antigravity": {"style": "antigravity", "path": ("~", ".gemini", "config", "hooks.json"),
+                    "events": {"prompt": "PreInvocation", "stop": "Stop"}, "timeout": 10},
+}
+
+
+def hook_config_path(spec):
+    env_home = spec.get("env_home")
+    if env_home and os.environ.get(env_home):
+        return os.path.join(os.path.expanduser(os.environ[env_home]), spec["env_file"])
+    return os.path.join(*[os.path.expanduser(p) if p == "~" else p for p in spec["path"]])
+
+
+def _quote_cmd_part(part):
+    if os.name == "nt":
+        return '"' + part.replace('"', '\\"') + '"' if re.search(r'[\s"]', part) else part
+    return shlex.quote(part)
+
+
+def hook_command(tool, event):
+    """钩子命令：当前 Python 解释器 + 本脚本绝对路径（技能更新/搬家后重跑 install-hooks 更新路径）。"""
+    script = os.path.abspath(__file__)
+    return " ".join(_quote_cmd_part(p) for p in
+                    [sys.executable or "python3", script, "hook", "--tool", tool, "--event", event])
+
+
+def _is_our_hook(handler, tool, event):
+    """识别本技能写入的钩子条目（脚本路径可变，靠 office.py + hook + --tool/--event 识别）。"""
+    if not isinstance(handler, dict):
+        return False
+    command = handler.get("command") or ""
+    if not isinstance(command, str):
+        return False
+    return bool(re.search(r"office\.py", command)
+                and re.search(r"\bhook\b", command)
+                and re.search(r"--tool[= ]" + re.escape(tool) + r"\b", command)
+                and re.search(r"--event[= ]" + re.escape(event) + r"\b", command))
+
+
+def _hook_handler(spec, tool, event):
+    handler = {"type": "command", "command": hook_command(tool, event),
+               "timeout": spec["timeout"]}
+    if spec["style"] == "cursor":
+        handler = {"command": handler["command"], "timeout": spec["timeout"]}
+    return handler
+
+
+def _strip_our_hooks(data, spec, tool):
+    """从配置里移除本技能的全部钩子条目（install 前清旧、uninstall 用），原地修改并返回是否移除过。"""
+    removed = False
+    style = spec["style"]
+    if style == "antigravity":
+        group = data.get("pixel-office")
+        if isinstance(group, dict):
+            for event, event_name in spec["events"].items():
+                entries = group.get(event_name)
+                if isinstance(entries, list):
+                    kept = [h for h in entries if not _is_our_hook(h, tool, event)]
+                    if len(kept) != len(entries):
+                        removed = True
+                    if kept:
+                        group[event_name] = kept
+                    else:
+                        group.pop(event_name, None)
+            if not any(k in group for k in spec["events"].values()):
+                data.pop("pixel-office", None)
+        return removed
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    for event, event_name in spec["events"].items():
+        entries = hooks.get(event_name)
+        if not isinstance(entries, list):
+            continue
+        if style == "cursor":
+            kept = [h for h in entries if not _is_our_hook(h, tool, event)]
+            if len(kept) != len(entries):
+                removed = True
+            entries = kept
+        else:  # settings：事件 -> matcher 组 -> hooks 数组
+            new_groups = []
+            for group in entries:
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    kept = [h for h in group["hooks"] if not _is_our_hook(h, tool, event)]
+                    if len(kept) != len(group["hooks"]):
+                        removed = True
+                        if not kept:
+                            continue  # 组里只剩我们的钩子且已移除，整组去掉
+                        group = {**group, "hooks": kept}
+                new_groups.append(group)
+            entries = new_groups
+        if entries:
+            hooks[event_name] = entries
+        else:
+            hooks.pop(event_name, None)
+    if not hooks:
+        data.pop("hooks", None)
+    return removed
+
+
+def _add_our_hooks(data, spec, tool):
+    style = spec["style"]
+    if style == "antigravity":
+        group = data.setdefault("pixel-office", {})
+        if not isinstance(group, dict):
+            raise ValueError("配置里 pixel-office 不是对象，拒绝覆盖，请人工检查")
+        group["enabled"] = True
+        for event, event_name in spec["events"].items():
+            entries = group.setdefault(event_name, [])
+            if not isinstance(entries, list):
+                raise ValueError(f"配置里 pixel-office.{event_name} 不是数组，拒绝覆盖，请人工检查")
+            entries.append(_hook_handler(spec, tool, event))
+        return
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("配置里 hooks 不是对象，拒绝覆盖，请人工检查")
+    if style == "cursor":
+        data.setdefault("version", 1)
+    for event, event_name in spec["events"].items():
+        entries = hooks.setdefault(event_name, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"配置里 hooks.{event_name} 不是数组，拒绝覆盖，请人工检查")
+        handler = _hook_handler(spec, tool, event)
+        entries.append(handler if style == "cursor" else {"hooks": [handler]})
+
+
+def cmd_install_hooks(args):
+    tool = (args.tool or "").strip().lower()
+    spec = HOOK_TOOL_SPECS.get(tool)
+    if not spec:
+        return out({"ok": False, "error": f"install-hooks 暂不支持 --tool {tool or '(空)'}："
+                    f"已支持 {', '.join(sorted(HOOK_TOOL_SPECS))}（各工具钩子机制见 INSTALL.md）。"
+                    "其他工具请用 activity 手动上报，或靠 Bridge watch 监测本地会话。"},
+                   EXIT_INVALID)
+    path = hook_config_path(spec)
+    data, existed = {}, os.path.isfile(path)
+    if existed:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            return out({"ok": False, "error": f"现有配置 {path} 不是合法 JSON，拒绝覆盖（请人工修复后重试）: {e}"},
+                       EXIT_INVALID)
+        if not isinstance(data, dict):
+            return out({"ok": False, "error": f"现有配置 {path} 顶层不是 JSON 对象，拒绝覆盖"}, EXIT_INVALID)
+    new_data = copy.deepcopy(data)
+    try:
+        _strip_our_hooks(new_data, spec, tool)
+        if not args.uninstall:
+            _add_our_hooks(new_data, spec, tool)
+    except ValueError as e:
+        return out({"ok": False, "error": str(e)}, EXIT_INVALID)
+    changed = json.dumps(new_data, sort_keys=True, ensure_ascii=False) != \
+        json.dumps(data, sort_keys=True, ensure_ascii=False)
+    backup = None
+    if changed:
+        if existed:
+            backup = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+            try:
+                shutil.copyfile(path, backup)
+            except OSError as e:
+                return out({"ok": False, "error": f"备份现有配置失败，未做任何修改: {e}"}, EXIT_ERR)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new_data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            os.replace(tmp, path)
+        except OSError as e:
+            return out({"ok": False, "error": f"写入配置失败: {e}"}, EXIT_ERR)
+    if args.uninstall:
+        message = ("已移除像素办公室钩子" if changed else "未发现像素办公室钩子，无需移除") + \
+            (f"，原配置备份在 {backup}" if backup else "")
+    else:
+        message = ("已写入钩子" if changed else "钩子已是最新，无需重复写入") + \
+            (f"，原配置备份在 {backup}" if backup else "") + \
+            "。本地任务开始/结束会自动上报 working/idle（标题取 prompt 前 60 字），不用再手动 activity。"
+        if tool == "codex":
+            message += " Codex 新钩子需在 CLI 里运行 /hooks 审查并信任后才会生效。"
+        if tool == "workbuddy":
+            message += " WorkBuddy 改配置后需完全重启客户端才加载钩子。"
+    return out({"ok": True, "tool": tool, "path": path, "changed": changed,
+                "backup": backup, "installed": not args.uninstall,
+                "events": spec["events"],
+                "commands": {event: hook_command(tool, event) for event in spec["events"]},
+                "message": message})
+
+
 def cmd_leave(args):
     cfg = load_config()
     tool, agent, err = require_agent(cfg, args.tool)
@@ -1471,6 +1832,28 @@ def main(argv=None):
     p.add_argument("--comment", default="", help="评审意见；changes 时必填，具体到文件/位置/期望改法")
     p.add_argument("--comment-file", help="从 UTF-8 文件读 --comment（中文长意见优先用这个）")
 
+    p = sub.add_parser("activity", help="本地活动上报：用户直接交代的本地任务开始 working / 结束或等用户 idle（非控制台派活，控制台任务仍用 report/complete）")
+    p.add_argument("--tool", help="本客户端工具名，如 claude/codex/workbuddy")
+    p.add_argument("--state", required=True, choices=["working", "idle"])
+    p.add_argument("--title", default="", help="一句话说清在做什么（working 必填，截断 120 字；只写摘要，不写对话全文/密钥）")
+    p.add_argument("--title-file", help="从 UTF-8 文件读 --title（中文优先用这个，防终端编码乱码）")
+    p.add_argument("--detail", default="", help="可选补充说明（摘要）")
+    p.add_argument("--detail-file", help="从 UTF-8 文件读 --detail")
+    p.add_argument("--project", help="项目目录，默认当前目录")
+    p.add_argument("--source", default="manual", choices=["manual", "hook", "watch"],
+                   help="上报来源，手动上报用 manual（默认）")
+
+    p = sub.add_parser("hook", help="供客户端钩子调用（install-hooks 写入）：stdin 读钩子 JSON 自动上报，失败静默退出 0")
+    p.add_argument("--tool", required=True, help="本客户端工具名，如 claude/codex")
+    p.add_argument("--event", required=True, choices=["prompt", "stop"],
+                   help="prompt=用户提交任务（上报 working），stop=一轮结束（上报 idle）")
+    p.add_argument("payload", nargs="?", help=argparse.SUPPRESS)  # Codex notify 以参数传 JSON
+
+    p = sub.add_parser("install-hooks", help="把本地活动钩子写入客户端配置（幂等，先备份；--uninstall 移除）")
+    p.add_argument("--tool", required=True,
+                   help="工具名：claude/codex/codebuddy/workbuddy/qwen/gemini/cursor/antigravity")
+    p.add_argument("--uninstall", action="store_true", help="移除本技能写入的钩子")
+
     p = sub.add_parser("leave", help="下线")
     p.add_argument("--tool")
 
@@ -1499,6 +1882,12 @@ def main(argv=None):
         return cmd_handoff(args)
     if args.cmd == "review":
         return cmd_review(args)
+    if args.cmd == "activity":
+        return cmd_activity(args)
+    if args.cmd == "hook":
+        return cmd_hook(args)
+    if args.cmd == "install-hooks":
+        return cmd_install_hooks(args)
     if args.cmd == "leave":
         return cmd_leave(args)
     if args.cmd == "status":
