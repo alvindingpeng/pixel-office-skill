@@ -117,7 +117,8 @@ install-hooks 把钩子写进对应客户端的用户级配置：每轮用户提
 | Qwen Code | 官方 hooks，Claude 同构 | `~/.qwen/settings.json` | `UserPromptSubmit` / `Stop` | ✅ `--tool qwen` |
 | Gemini CLI | 官方 hooks，事件名不同、timeout 单位毫秒 | `~/.gemini/settings.json` | `BeforeAgent` / `AfterAgent` | ✅ `--tool gemini` |
 | Cursor | 官方 hooks，扁平条目 | `~/.cursor/hooks.json` | `beforeSubmitPrompt` / `stop` | ✅ `--tool cursor` |
-| Antigravity | 官方 hooks.json（命名组）；无 prompt 提交事件 | `~/.gemini/config/hooks.json` | `PreInvocation`（每次调模型前，一轮可多次）/ `Stop` | ✅ `--tool antigravity` |
+| Antigravity | 官方 hooks.json（命名组）；无 prompt 提交事件 | `~/.gemini/config/hooks.json` | `PreInvocation`（每次调模型前，一轮可多次）/ `Stop` | ✅ `--tool antigravity`，新开会话生效 |
+| DeepSeek Harness（dsh） | 本体无内置 hooks；第一方桥包 `@deepseek-ai/dsh-hooks-claude-code` 在 profile 的 `cordis.patch.yml` 里 bare insert 挂载（`id`/`name`/`config.configPath` 指向 CC 形状 hooks JSON），或社区插件 dsh-hooks-plugin 读全局 hooks.json | `~/.dsh/hooks.json`（社区插件）+ `~/.dsh/pixel-office/hooks.json` 与 `~/.dsh/profiles/*/cordis.patch.yml` 挂载块（第一方桥）；`$DSH_HOME` 优先于 `~/.dsh` | `UserPromptSubmit` / `Stop`（`PreCompact`/`PostToolUseFailure`/`SessionEnd` 不能桥接，本技能不用） | ✅ `--tool dsh`（`deepseek`/`deepseek-harness` 别名互认），双写两条路；重启 dsh 会话/服务后生效，桥包未随 dsh 安装需先装桥包（或社区插件）二选一 |
 | 其他工具 | 未查证/无钩子 | — | — | ❌ install-hooks 会明确报错；用手动 `activity`，或靠 Bridge watch 监测本地会话 |
 
 说明：
@@ -126,6 +127,23 @@ install-hooks 把钩子写进对应客户端的用户级配置：每轮用户提
   `agent-turn-complete` 一个事件、JSON 以命令行参数传入、只能配一个程序）。
   本技能不用它装钩子（没有「开始」事件、且会占用用户唯一的 notify 位），
   用官方 hooks 实现开始+结束双向报；`office.py hook` 本身兼容 notify 的参数传 JSON 方式。
-- 装了钩子就不要再手动 activity，避免重复上报互相覆盖；手动上报适合没装钩子的工具。
+- 钩子只是自动层：没装钩子、或不确定装没装/生没生效时，本地任务开始前
+  必须先手动 `activity` 上报 working、结束报 idle 兜底，不要假设钩子会替你报。
+  确认钩子已生效后才不用手动报，避免重复上报互相覆盖。
+  join/status 输出含自检字段：`hooks_installed`（true 已装 / false 未装或不完整 /
+  null 工具不支持钩子）、`last_activity_report_at`（上次成功上报时间）、
+  未装时 `activity_hint` 给确切的 install-hooks 命令。
+- 各工具生效条件：Codex 须 `/hooks` 审查信任；WorkBuddy 须完全重启客户端
+  （「装了钩子但 activity 一直 null」最常见原因就是没重启）；Antigravity 新开会话；
+  dsh 须重启会话/服务且桥包（或社区插件）存在；Claude/CodeBuddy/Qwen/Gemini/Cursor
+  新开会话生效。
+- dsh 细节：install-hooks 双写 `~/.dsh/hooks.json`（合并现有、保留其他钩子）与
+  `~/.dsh/pixel-office/hooks.json`（仅本技能钩子），并把带标记注释的 bare insert
+  挂载块（`id: pixel-office-hooks`）写进每个已存在 profile 的 `cordis.patch.yml`
+  （幂等、自动备份）；没有 profiles 目录时创建 `profiles/web/cordis.patch.yml`
+  并在输出 message 里说明，实际 profile 不是 web 时在该 profile 出现后重跑一次。
+  `--uninstall` 三处一并移除。桥包未随 dsh 安装时先装：
+  `dsh plugin --profile <profile> add @deepseek-ai/dsh-hooks-claude-code`
+  （或装社区 dsh-hooks-plugin 读 `~/.dsh/hooks.json`），然后重启 dsh 会话/服务。
 - 钩子命令里写的是安装时本技能 `scripts/office.py` 的绝对路径与当前 Python 解释器；
   技能目录搬家或换 Python 后重跑一次 `install-hooks` 更新路径即可。

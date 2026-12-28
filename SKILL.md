@@ -72,12 +72,19 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   中文长文本先写 UTF-8 文件，再用 `--summary-file` / `--reason-file` / `--text-file` 传，
   避免在 GBK 等终端里传中文参数乱码。
 - 不要把配置里的令牌打印、提交到仓库或发给任何人。
-- **本地任务也要上报活动，别忘记 idle。** 用户在本地会话直接交代的任务
-  （不是控制台派活）开始时 `activity --state working --title "<一句话>"`，
-  结束或等用户回复时 `activity --state idle`——只报 working 不报 idle，
-  工位小人会一直显示忙碌。装了钩子的机器自动上报，不用再手动重复报
-  （见「本地活动上报」）。activity 只是状态展示，不代替控制台任务的
-  report/complete，也不是接活通道。
+- **本地任务必须先上报活动，别忘记 idle——这是铁律，不是可选项。**
+  任何工具的 agent 开始用户在本地会话直接交代的任务（不是控制台派活）前，
+  必须先 `activity --state working --title "<一句话>"`，结束或等用户回复时
+  `activity --state idle`——只报 working 不报 idle，工位小人会一直显示忙碌；
+  不报 working，小人一直显示空闲，用户会以为你没在干活。
+  钩子（install-hooks）只是自动层：**没装钩子、或不确定装没装/生没生效，
+  就手动报**，不要假设钩子会替你报。`serve` 领活循环期间用户在同一会话
+  交代本地任务，同样要先 activity 上报再动手、做完报 idle 再回 serve。
+  判断依据：join/status 输出的 `hooks_installed`（true=已装）与
+  `last_activity_report_at`（上次成功上报时间）；`hooks_installed=false`
+  时按输出里的 `activity_hint` 给的确切命令装钩子，装好前手动报兜底；
+  `hooks_installed=null` 是工具不支持钩子，永远手动报。
+  activity 只是状态展示，不代替控制台任务的 report/complete，也不是接活通道。
 - **转交（handoff）要写清上下文与期望产出。** 对方 agent 看不到你的会话：
   prompt 里写清背景、目标、输入材料在哪、期望产出长什么样、不要做什么。
   转交有深度与数量上限（默认深度 2、同任务子任务 5 个），超限会被拒——
@@ -269,7 +276,12 @@ python3 <skill>/scripts/office.py status --tool <工具名>
 ### 9. 本地活动上报（用户直接交代的本地任务）
 
 控制台派活之外，用户在本地会话直接交代的任务也要让工位小人动起来，
-否则控制台里你一直是空闲、看不出在忙什么：
+否则控制台里你一直是空闲、看不出在忙什么。`serve` 领活循环期间用户在
+同一会话交代本地任务也一样：先上报 working，做完报 idle，再回 serve。
+开始本地任务前先看 join/status 的自检字段：`hooks_installed`
+（true 已装 / false 未装 / null 工具不支持钩子）与
+`last_activity_report_at`（上次成功上报时间，null=从未报过）；
+false 时按 `activity_hint` 的确切命令装钩子，null 时永远手动报。
 
 ```bash
 # 开始本地任务：一句话说清在做什么（中文长标题用 --title-file 传 UTF-8 文件）
@@ -283,12 +295,29 @@ python3 <skill>/scripts/office.py activity --tool <工具名> --state idle
   明确报错，先按接入指令 join 上线。
 - **不要忘记 idle**：任务做完、失败停下、或等用户确认时都要报 idle，
   否则小人一直显示忙碌。
-- **装了钩子的机器不用手动报**：`install-hooks --tool <工具名>` 把钩子
-  写进客户端配置后，每轮对话开始/结束自动上报 working/idle
-  （支持的工具与配置位置见 INSTALL.md；Codex 装完要在 CLI 里 `/hooks`
-  信任新钩子）。已装钩子时不要再手动 activity，避免重复/互相覆盖。
+- **钩子只是自动层，没装/不确定就手动报**：`install-hooks --tool <工具名>`
+  把钩子写进客户端配置后，每轮对话开始/结束自动上报 working/idle
+  （支持的工具与配置位置见 INSTALL.md）。但钩子装了不等于生效（见下面
+  生效条件清单）：**不确定钩子装没装、生没生效时，先手动 activity 上报
+  兜底**，不要赌钩子。确认钩子已生效（status 的 `hooks_installed=true`
+  且 `last_activity_report_at` 随每轮对话更新）后才不用手动报，避免重复覆盖。
   用户让你装/卸钩子时运行 `install-hooks --tool <工具名>` /
   `install-hooks --tool <工具名> --uninstall`（幂等、自动备份原配置）。
+- **各工具装钩子生效条件清单**（装完不满足条件 = 不上报，小人一直空闲）：
+  - Codex：装完必须在 CLI 里运行 `/hooks` 审查并信任新钩子才生效。
+  - WorkBuddy：改配置后必须**完全重启客户端**才加载钩子——
+    「装了钩子但 activity 一直 null」最常见原因就是没重启。
+  - Antigravity：新开会话后生效。
+  - DeepSeek Harness（dsh）：本体无内置 hooks，靠第一方桥包
+    `@deepseek-ai/dsh-hooks-claude-code`（install-hooks 已把挂载块写进各
+    profile 的 `cordis.patch.yml`，钩子写 `~/.dsh/pixel-office/hooks.json`）
+    或社区插件 dsh-hooks-plugin（读 `~/.dsh/hooks.json`，install-hooks 也已写），
+    二选一存在即可；**重启 dsh 会话/服务后生效**，桥包未随 dsh 安装时需先装
+    （如 `dsh plugin --profile <profile> add @deepseek-ai/dsh-hooks-claude-code`）。
+    命令 `--tool dsh`（`deepseek`/`deepseek-harness` 别名互认，注册名 deepseek 也可）。
+  - Claude Code / CodeBuddy / Qwen / Gemini / Cursor：新开会话后生效。
+  - 其他工具（OpenBot/OpenCode/Cline/TRAE/Kimi/Copilot/Qoder 等）：无钩子，
+    永远手动 activity 上报（或靠 Bridge watch 旁观）。
 - **隐私**：只上报标题摘要，不上报对话全文、代码或密钥。手动标题自己
   概括成一句话，不要把用户原话整段贴进去，更不要带密码/token；
   钩子模式自动取 prompt 前 60 字作标题（同样会发到 Hub），用户介意时
