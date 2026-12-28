@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # pixel-office 技能安装脚本（Mac / Linux）
-# 用法：bash install.sh <claude|codex|qwen|qoder> [--force]
+# 用法：bash install.sh <工具> [--force]，工具见下方 case（claude/codex/workbuddy/codebuddy/
+#       antigravity/openbot/deepseek/cursor/gemini/qwen/qoder/opencode/cline/trae/kimi/copilot/other）
 # 行为：把技能装到对应客户端的技能目录；已存在且是 git 仓库则 pull 更新；
 #       已存在但不是 git 仓库时提示确认（--force 直接覆盖备份后重装）。
 set -eu
@@ -18,10 +19,23 @@ case "$TOOL" in
   codex)  DEST="${CODEX_HOME:-$HOME/.agents}/skills/pixel-office"
           # CODEX_HOME 已含 skills 时避免重复：若以 /skills 结尾则直接用
           case "${CODEX_HOME:-}" in */skills) DEST="$CODEX_HOME/pixel-office" ;; esac ;;
+  workbuddy) DEST="$HOME/.workbuddy/skills/pixel-office" ;;
+  codebuddy) DEST="$HOME/.codebuddy/skills/pixel-office" ;;
+  antigravity) DEST="$HOME/.gemini/config/skills/pixel-office" ;;
+  openbot|other) DEST="$HOME/.agents/skills/pixel-office" ;;
+  deepseek) DEST="${DSH_HOME:-$HOME/.dsh}/skills/pixel-office" ;;
+  cursor) DEST="$HOME/.cursor/skills/pixel-office" ;;
+  gemini) DEST="$HOME/.gemini/skills/pixel-office" ;;
   qwen)   DEST="$HOME/.qwen/skills/pixel-office" ;;
   qoder)  DEST="$HOME/.qoder/skills/pixel-office"
           echo "提示：Qoder 技能目录未核实，默认装到 $DEST；若技能没被发现，请查 Qoder 官方文档后移动目录。" ;;
-  *) echo "用法：bash install.sh <claude|codex|qwen|qoder> [--force]" >&2; exit 1 ;;
+  opencode) DEST="$HOME/.config/opencode/skills/pixel-office" ;;
+  cline)  DEST="$HOME/.cline/skills/pixel-office" ;;
+  trae)   DEST="$HOME/.trae/skills/pixel-office"
+          echo "提示：TRAE 国内版技能目录为 ~/.trae-cn/skills/pixel-office，请按版本确认。" ;;
+  kimi)   DEST="$HOME/.kimi-code/skills/pixel-office" ;;
+  copilot) DEST="$HOME/.copilot/skills/pixel-office" ;;
+  *) echo "用法：bash install.sh <claude|codex|workbuddy|codebuddy|antigravity|openbot|deepseek|cursor|gemini|qwen|qoder|opencode|cline|trae|kimi|copilot|other> [--force]" >&2; exit 1 ;;
 esac
 
 install_from_local() {

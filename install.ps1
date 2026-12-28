@@ -1,9 +1,9 @@
 # pixel-office 技能安装脚本（Windows PowerShell）
-# 用法：powershell -ExecutionPolicy Bypass -File install.ps1 <claude|codex|qwen|qoder> [-Force]
+# 用法：powershell -ExecutionPolicy Bypass -File install.ps1 <工具> [-Force]（工具见 ValidateSet）
 # 行为：把技能装到对应客户端的技能目录；已存在且是 git 仓库则 pull 更新；
 #       已存在但不是 git 仓库时提示确认（-Force 直接备份后重装）。
 param(
-  [Parameter(Mandatory = $true)][ValidateSet("claude", "codex", "qwen", "qoder")][string]$Tool,
+  [Parameter(Mandatory = $true)][ValidateSet("claude","codex","workbuddy","codebuddy","antigravity","openbot","deepseek","cursor","gemini","qwen","qoder","opencode","cline","trae","kimi","copilot","other")][string]$Tool,
   [switch]$Force
 )
 $ErrorActionPreference = "Stop"
@@ -22,7 +22,20 @@ switch ($Tool) {
       else { $Dest = Join-Path $env:CODEX_HOME "skills\pixel-office" }
     } else { $Dest = Join-Path $HomeDir ".agents\skills\pixel-office" }
   }
+  "workbuddy" { $Dest = Join-Path $HomeDir ".workbuddy\skills\pixel-office" }
+  "codebuddy" { $Dest = Join-Path $HomeDir ".codebuddy\skills\pixel-office" }
+  "antigravity" { $Dest = Join-Path $HomeDir ".gemini\config\skills\pixel-office" }
+  "openbot" { $Dest = Join-Path $HomeDir ".agents\skills\pixel-office" }
+  "other" { $Dest = Join-Path $HomeDir ".agents\skills\pixel-office" }
+  "deepseek" { $dsh = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HomeDir ".dsh" }; $Dest = Join-Path $dsh "skills\pixel-office" }
+  "cursor" { $Dest = Join-Path $HomeDir ".cursor\skills\pixel-office" }
+  "gemini" { $Dest = Join-Path $HomeDir ".gemini\skills\pixel-office" }
   "qwen" { $Dest = Join-Path $HomeDir ".qwen\skills\pixel-office" }
+  "opencode" { $Dest = Join-Path $HomeDir ".config\opencode\skills\pixel-office" }
+  "cline" { $Dest = Join-Path $HomeDir ".cline\skills\pixel-office" }
+  "trae" { $Dest = Join-Path $HomeDir ".trae\skills\pixel-office"; Write-Host "提示：TRAE 国内版技能目录为 ~/.trae-cn/skills/pixel-office，请按版本确认。" }
+  "kimi" { $Dest = Join-Path $HomeDir ".kimi-code\skills\pixel-office" }
+  "copilot" { $Dest = Join-Path $HomeDir ".copilot\skills\pixel-office" }
   "qoder" {
     $Dest = Join-Path $HomeDir ".qoder\skills\pixel-office"
     Write-Host "提示：Qoder 技能目录未核实，默认装到 $Dest；若技能没被发现，请查 Qoder 官方文档后移动目录。"

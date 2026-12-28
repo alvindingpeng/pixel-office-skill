@@ -6,9 +6,24 @@
 | 客户端 | 安装目录 |
 |---|---|
 | Claude Code | `~/.claude/skills/pixel-office/` |
-| Codex | `~/.agents/skills/pixel-office/`（或 `$CODEX_HOME/skills/pixel-office/`） |
+| Codex | `~/.agents/skills/pixel-office/（或 `$CODEX_HOME/skills/`）` |
+| WorkBuddy（腾讯桌面版） | `~/.workbuddy/skills/pixel-office/` |
+| CodeBuddy / WorkBuddy Code CLI | `~/.codebuddy/skills/pixel-office/` |
+| Antigravity（Google） | `~/.gemini/config/skills/pixel-office/` |
+| OpenBot | `~/.agents/skills/pixel-office/（或工作区 `.agents/skills/`）` |
+| DeepSeek Harness（dsh） | `~/.dsh/skills/pixel-office/（或 `$DSH_HOME/skills/`）` |
+| Cursor | `~/.cursor/skills/pixel-office/` |
+| Gemini CLI | `~/.gemini/skills/pixel-office/` |
 | Qwen Code | `~/.qwen/skills/pixel-office/` |
-| Qoder / Qoder CN | 目录未核实，以 Qoder 官方文档的技能目录为准，把本包复制过去即可 |
+| Qoder / Qoder CN | `~/.qoder/skills/pixel-office/（未核实，以其官方文档为准）` |
+| OpenCode | `~/.config/opencode/skills/pixel-office/` |
+| Cline | `~/.cline/skills/pixel-office/` |
+| TRAE | `~/.trae/skills/pixel-office/（国内版 `~/.trae-cn/skills/`）` |
+| Kimi Code | `~/.kimi-code/skills/pixel-office/` |
+| GitHub Copilot | `~/.copilot/skills/pixel-office/` |
+| 其他 / 通用 SKILL.md agent | `其技能目录；不确定时 `~/.agents/skills/pixel-office/`` |
+
+技能目录以各工具官方文档为准（2026-12-28 查证）；不在表里的工具选向导「其他/通用」自定义 tool 名即可。
 
 ## 安装步骤（以 Claude Code 为例，其他客户端换目录）
 

@@ -172,9 +172,13 @@ def cmd_join(args):
         return out({"ok": False, "error": "未指定 Hub 地址：技能不内置固定服务器，"
                     "请用控制台「接入新 agent」向导生成的指令执行 join --hub <Hub地址> --code <一次性token>，"
                     "不要自己猜地址"}, EXIT_INVALID)
-    tool = args.tool
-    if not tool:
-        return out({"ok": False, "error": "join 需要 --tool（codex/claude/qodercn/qoder/qwen 等）"}, EXIT_INVALID)
+    tool = (args.tool or "").strip().lower()
+    # tool 名不设白名单（新工具随时可接入），只校验格式
+    if not tool or len(tool) > 32 or not all(
+            c.isascii() and (c.islower() or c.isdigit() or (i > 0 and c in "-_"))
+            for i, c in enumerate(tool)):
+        return out({"ok": False, "error": "join 需要 --tool <工具名>（如 claude/codex/workbuddy/antigravity/openbot/deepseek，"
+                    "或自定义名：小写字母/数字开头，只允许小写字母、数字、连字符、下划线，最长 32）"}, EXIT_INVALID)
     agents = cfg.setdefault("agents", {})
     agent = agents.get(tool, {})
     machine = args.machine or agent.get("machine_name") or socket.gethostname()
@@ -385,7 +389,7 @@ def main(argv=None):
     p.add_argument("--code", help="控制台生成的一次性配对码")
     p.add_argument("--machine", help="机器名，默认主机名")
     p.add_argument("--region", help="地区标签，如 本地/国内/美西")
-    p.add_argument("--tool", required=True, help="本客户端工具名：codex/claude/qodercn/qoder/qwen")
+    p.add_argument("--tool", required=True, help="本客户端工具名：claude/codex/workbuddy/codebuddy/antigravity/openbot/deepseek/cursor/gemini/qwen/qodercn/opencode/cline/trae/kimi/copilot 或自定义名（小写字母/数字/连字符/下划线）")
     p.add_argument("--roots", help="目录白名单，逗号分隔，默认当前目录")
 
     p = sub.add_parser("wait", help="长轮询领已批准任务")

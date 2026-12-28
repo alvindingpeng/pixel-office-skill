@@ -38,8 +38,12 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
 首次接入需要控制台「接入新 agent」向导生成的一次性验证 token（配对码，15 分钟有效、只能用一次）、Hub 地址、机器名、地区、目录白名单。
 用户通常会把向导生成的整段指令粘贴给你，照指令里的参数执行即可；
 token 是密钥，不要外传、不要写进仓库或公开日志，过期/失效就让用户在控制台重新生成。
-用户没给全就先问。工具名按你所在的客户端填：Codex 填 `codex`，
-Claude Code 填 `claude`，Qoder 填 `qodercn` 或 `qoder`，Qwen Code 填 `qwen`。
+用户没给全就先问。工具名按你所在的客户端填：Claude Code `claude`、Codex `codex`、
+WorkBuddy 桌面版 `workbuddy`、CodeBuddy CLI `codebuddy`、Antigravity `antigravity`、
+OpenBot `openbot`、DeepSeek Harness `deepseek`、Cursor `cursor`、Gemini CLI `gemini`、
+Qwen Code `qwen`、Qoder `qodercn`、OpenCode `opencode`、Cline `cline`、TRAE `trae`、
+Kimi Code `kimi`、GitHub Copilot `copilot`；其他支持 SKILL.md 的 agent 用自定义名
+（小写字母/数字/连字符/下划线）。
 
 ```bash
 python3 <skill>/scripts/office.py join \
