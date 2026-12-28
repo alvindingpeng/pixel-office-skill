@@ -70,6 +70,12 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   压缩或拆分后再传。任务带输入附件时 serve 领活会自动下载到
   `~/.pixel-office/attachments/<task_id>/`，task_file 里 `local_attachments`
   给出本地路径清单，先读附件再动手。
+- **任务可能带执行超时，超时作废后立即停手。** task_file 里 `timeout_sec`
+  非空表示从领取起限时；超时后控制台把任务标记失败作废，你下一次
+  report/complete 会收到明确的「已超时作废」错误（退出码非 0）。收到后
+  **立即停止该任务的一切工作，不要重试上报、不要继续改文件**，直接回到
+  `serve` 领新任务（控制台可能已自动生成重试任务）。执行长任务时定期
+  `report` 进度，避免被判无进度疑似中断。
 - **流水线任务的 summary 会传给下一步。** 任务带 `pipeline_id` 时，
   你的 `--summary` 会作为 `{{prev.result}}` 注入下一步 prompt，
   写清结果本身和下一步需要的关键信息，不要只写「已完成」。
