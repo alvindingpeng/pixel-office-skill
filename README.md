@@ -148,6 +148,23 @@ Windows 从 python.org 安装并勾选加入 PATH，Linux 用包管理器安装 
 每台电脑、每个客户端各装一份技能，在控制台各生成一份接入指令分别 join，
 工位互不影响；旧机器不用了在控制台吊销即可。
 
+
+## MCP 接入（把办公室当工具）
+
+Hub 暴露 MCP server 端点 `POST {Hub地址}/mcp`（Streamable HTTP），任何
+MCP 客户端（Claude Code / Codex / Cursor 等）都能调用办公室工具：
+查机器、派活（默认等主人批准）、查任务、取消、启动流水线、看用量、
+列模板。没有审批工具，审批权只在主人手里。
+
+主人在控制台「⚙️ 服务器设置 → 🔌 MCP 接入」生成 Token（只读/可派活
+两档）后，按设置页片段配置客户端即可。不支持远程 MCP 的客户端用本仓库
+的本地 stdio 桥：
+
+```bash
+PIXEL_OFFICE_HUB=<Hub地址> PIXEL_OFFICE_MCP_TOKEN=<Token> \
+  python3 scripts/mcp-bridge.py
+```
+
 ## 同步说明
 
 本仓库内容与像素办公室主仓库 `skill/pixel-office/` 保持同一份：

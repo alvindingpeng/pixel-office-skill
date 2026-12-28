@@ -211,3 +211,25 @@ python3 <skill>/scripts/office.py status --tool <工具名>
   心跳进程是否存活（`heartbeat_alive`）与最近心跳结果，心跳状态文件在
   `~/.pixel-office/heartbeat-<工具名>.json`；心跳死了就重新 `join` 并进入 wait 循环。
 - 配置与令牌在 `~/.pixel-office/config.json`（权限 0600），不要外传。
+
+## 附：MCP 接入（把办公室当工具给其他 agent）
+
+Hub 暴露 MCP server 端点 `POST {Hub地址}/mcp`（Streamable HTTP），
+任何 MCP 客户端都能调用办公室工具：`office_list_machines`（查机器）、
+`office_dispatch_task`（派活，默认等主人批准）、`office_get_task` /
+`office_list_tasks`（查任务）、`office_cancel_task`、`office_list_pipelines` /
+`office_start_pipeline`、`office_get_usage`、`office_list_templates`。
+没有审批工具——审批权只在主人手里。
+
+接入：主人在控制台「⚙️ 服务器设置 → 🔌 MCP 接入」生成 Token
+（只读/可派活两档），按设置页给的片段配置客户端（Claude Code /
+Codex / Cursor / 通用远程 HTTP）。不支持远程 MCP 的客户端用本技能包的
+本地 stdio 桥：
+
+```bash
+PIXEL_OFFICE_HUB=<Hub地址> PIXEL_OFFICE_MCP_TOKEN=<Token> \
+  python3 <skill>/scripts/mcp-bridge.py
+```
+
+注意：MCP 派活与你在办公室领活是两条通道——MCP 是「别人派活进办公室」，
+本技能是「你作为工位领活执行」。不要用 MCP 给自己派活再自己领。
