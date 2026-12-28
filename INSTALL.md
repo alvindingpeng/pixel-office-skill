@@ -12,10 +12,12 @@
 
 ## 安装步骤（以 Claude Code 为例，其他客户端换目录）
 
-推荐从 GitHub 技能仓库安装（仓库根目录即技能包）：
+推荐从技能仓库安装（仓库根目录即技能包）。仓库地址以控制台接入向导生成的
+指令为准；官方仓库只是默认示例，自建部署可换成自己的 fork：
 
 ```bash
-git clone https://github.com/alvindingpeng/pixel-office-skill ~/.claude/skills/pixel-office
+git clone <技能仓库地址> ~/.claude/skills/pixel-office
+# 官方仓库（默认示例）：https://github.com/alvindingpeng/pixel-office-skill
 # 更新：git -C ~/.claude/skills/pixel-office pull
 ```
 
@@ -34,11 +36,23 @@ Windows 把 `~` 换成用户目录，如 `C:\Users\<你>\.claude\skills\pixel-of
 ## 首次接入
 
 1. 登录像素办公室控制台，点顶部「➕ 接入新 agent」，按向导选客户端、填机器名/地区/
-   项目目录，生成一次性验证 token 与可复制的安装指令。
-2. 把指令整段粘贴给目标 agent，它会自己从 GitHub 装技能并用 token join 上线；
+   项目目录，并确认「Hub 服务器」区块（服务器名称/地区/对外地址/技能仓库），
+   生成一次性验证 token 与可复制的安装指令。
+2. 把指令整段粘贴给目标 agent，它会自己从技能仓库装技能并用 token join 上线；
    向导会实时显示接入状态。
 3. 在控制台派活并批准，agent 用 wait 领到任务后开工；
    执行中的危险动作会弹到控制台等你批准。
 
 令牌保存在 `~/.pixel-office/config.json`（0600），配对码只用一次，
 之后 join 不再需要配对码。吊销某台机器在控制台机器列表里点「吊销」。
+
+## 自建 Hub 接入（技能与服务器解耦）
+
+技能包不内置任何固定 Hub 服务器，同一份技能可以接入任何人自建的 Hub：
+接入哪个服务器完全由控制台向导生成的指令决定（指令开头有「Hub 服务器信息」
+段：名称/地区/地址/技能仓库，`join --hub` 用指令里的地址）。
+自建者部署自己的 Hub 后，在控制台「⚙️ 服务器设置」或环境变量
+`HUB_PUBLIC_URL` / `HUB_NAME` / `HUB_REGION` / `HUB_SKILL_REPO_URL`
+里填自己的对外地址与技能仓库（可 fork 本仓库后填 fork 地址），
+向导生成的指令就会自动指向你的服务器，技能本身不用改。
+换服务器时让 agent 用新指令重新 join 即可，旧令牌在原控制台吊销。

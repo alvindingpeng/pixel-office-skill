@@ -25,10 +25,12 @@
 最省事的方式：在像素办公室控制台点「➕ 接入新 agent」，按向导生成
 一次性验证 token 与安装指令，把整段指令粘贴给目标 agent，它会自己装好并上线。
 
-手动安装（以 Claude Code 为例，其他客户端换目录）：
+手动安装（以 Claude Code 为例，其他客户端换目录）。仓库地址以控制台向导
+生成的指令为准；下面是官方仓库（默认示例，自建部署可换自己的 fork）：
 
 ```bash
-git clone https://github.com/alvindingpeng/pixel-office-skill ~/.claude/skills/pixel-office
+git clone <技能仓库地址> ~/.claude/skills/pixel-office
+# 官方仓库（默认示例）：https://github.com/alvindingpeng/pixel-office-skill
 # 更新
 git -C ~/.claude/skills/pixel-office pull
 ```
@@ -51,8 +53,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1 claude
 ## 接入流程
 
 1. 登录像素办公室控制台（Hub），点「➕ 接入新 agent」。
-2. 选客户端工具，填机器名、地区、项目目录（白名单），生成一次性验证 token
-   与可复制的安装指令（token 15 分钟有效、只能用一次）。
+2. 选客户端工具，填机器名、地区、项目目录（白名单），确认「Hub 服务器」
+   区块（服务器名称/地区/对外地址/技能仓库），生成一次性验证 token
+   与可复制的安装指令（token 15 分钟有效、只能用一次；
+   指令开头有「Hub 服务器信息」段，写明接入的是哪个服务器）。
 3. 把指令粘贴给目标 agent；它安装技能后运行
    `scripts/office.py join --hub <Hub地址> --code <token> ...` 上线，
    控制台向导实时显示接入状态，工位出现在办公室里。
@@ -62,6 +66,28 @@ powershell -ExecutionPolicy Bypass -File install.ps1 claude
 
 令牌保存在 `~/.pixel-office/config.json`（权限 0600），
 之后重新上线直接 `join --tool <工具名>`，不再需要 token。
+
+## 自建 Hub 接入（技能与服务器解耦）
+
+**技能包不内置任何固定 Hub 服务器**，同一份技能可以接入任何人自建的 Hub：
+接入哪个服务器完全由控制台向导生成的指令决定（指令开头的「Hub 服务器信息」
+段写明服务器名称/地区/地址/技能仓库，`join --hub` 用指令里的地址；
+没传 `--hub` 且本地无已保存地址时脚本会报错，提示向控制台向导索取指令，
+不会自己猜或套用示例地址）。
+
+自建者部署自己的 Hub 后：
+
+1. 在 Hub 控制台「⚙️ 服务器设置」里填办公室名称、服务器地区、对外地址
+   （如 `https://office.example.com`）与技能仓库地址，保存即生效；
+   也可以用环境变量 `HUB_NAME` / `HUB_REGION` / `HUB_PUBLIC_URL` /
+   `HUB_SKILL_REPO_URL` 预置（控制台保存值优先）。
+2. 技能仓库可以 fork 本仓库后填 fork 地址，之后向导生成的指令会自动
+   从你的 fork clone 技能、指向你的 Hub，技能本身不用改代码。
+3. 对外地址未配置时，向导暂用当前访问地址并明确警告；
+   `localhost`/内网地址只有同机/同局域网的 agent 能连，跨地区接入
+   请填公网域名/IP 或内网穿透地址（生产环境套 HTTPS）。
+4. 换服务器时让 agent 用新 Hub 的向导指令重新 join 即可，
+   旧令牌在原控制台吊销。
 
 ## 审批铁律（写在 SKILL.md 里，agent 必须遵守）
 

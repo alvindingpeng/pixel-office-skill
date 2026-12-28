@@ -7,6 +7,9 @@ set -eu
 
 TOOL="${1:-}"
 FORCE="${2:-}"
+# 技能仓库地址：默认官方仓库（示例）；自建部署 fork 后用环境变量
+# PIXEL_OFFICE_SKILL_REPO=<你的技能仓库地址> 覆盖，或以控制台向导指令为准。
+# 注意：技能不内置 Hub 服务器地址，接入哪个 Hub 由向导指令的 join --hub 决定。
 REPO_URL="${PIXEL_OFFICE_SKILL_REPO:-https://github.com/alvindingpeng/pixel-office-skill}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 

@@ -76,7 +76,7 @@ def hub_request(cfg, method, path, body=None, token=None, timeout=30):
     """多 Hub 入口按序故障切换；成功后把可用入口排到前面。"""
     urls = cfg.get("hub_urls") or []
     if not urls:
-        raise HubError(0, "未配置 Hub 地址，请先 join --hub <地址>")
+        raise HubError(0, "未配置 Hub 地址：技能不内置固定服务器，请按控制台向导生成的指令先 join --hub <Hub地址>")
     last_err = None
     for i, base in enumerate(urls):
         req = urllib.request.Request(
@@ -166,6 +166,12 @@ def cmd_join(args):
         for h in args.hub:
             urls.extend(u.strip() for u in h.split(",") if u.strip())
         cfg["hub_urls"] = urls
+    if not cfg.get("hub_urls"):
+        # 技能不内置任何默认 Hub 服务器：地址只能来自控制台向导生成的接入指令，
+        # 或此前 join 成功后保存在本地 config 的地址。
+        return out({"ok": False, "error": "未指定 Hub 地址：技能不内置固定服务器，"
+                    "请用控制台「接入新 agent」向导生成的指令执行 join --hub <Hub地址> --code <一次性token>，"
+                    "不要自己猜地址"}, EXIT_INVALID)
     tool = args.tool
     if not tool:
         return out({"ok": False, "error": "join 需要 --tool（codex/claude/qodercn/qoder/qwen 等）"}, EXIT_INVALID)
@@ -374,10 +380,11 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("join", help="上线接入办公室（首次需配对码）")
-    p.add_argument("--hub", action="append", help="Hub 地址，可重复或逗号分隔（多入口故障切换）")
+    p.add_argument("--hub", action="append",
+                   help="Hub 地址（必填，取自控制台向导生成的接入指令；技能不内置默认服务器），可重复或逗号分隔（多入口故障切换）")
     p.add_argument("--code", help="控制台生成的一次性配对码")
     p.add_argument("--machine", help="机器名，默认主机名")
-    p.add_argument("--region", help="地区标签，如 金边/国内/美西")
+    p.add_argument("--region", help="地区标签，如 本地/国内/美西")
     p.add_argument("--tool", required=True, help="本客户端工具名：codex/claude/qodercn/qoder/qwen")
     p.add_argument("--roots", help="目录白名单，逗号分隔，默认当前目录")
 

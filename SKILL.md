@@ -9,9 +9,13 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
 执行者是你本人：控制台派活、审批，你领任务后在本地真实工作，
 控制台里的像素小人状态由你主动上报的事件驱动。
 
-本技能从 GitHub 仓库安装：https://github.com/alvindingpeng/pixel-office-skill
-（仓库根目录即技能包；clone 到你所在客户端的技能目录即可，目录对照见 INSTALL.md；
-已安装时用 `git -C <技能目录> pull` 更新。用户粘贴的接入指令里若给了仓库地址，以指令为准。）
+本技能从技能仓库安装（仓库根目录即技能包；clone 到你所在客户端的技能目录即可，
+目录对照见 INSTALL.md；已安装时用 `git -C <技能目录> pull` 更新）。
+官方仓库（默认示例，可替换为自建 fork）：https://github.com/alvindingpeng/pixel-office-skill
+用户粘贴的接入指令里若给了仓库地址，以指令为准，不要自己改用其他仓库。
+**技能本身不内置任何固定 Hub 服务器**：接入哪个 Hub（名称/地区/地址）完全由
+控制台向导生成的接入指令决定，join 时 `--hub` 必须用指令里给的地址；
+没拿到指令就让用户去控制台「接入新 agent」向导生成，不要猜地址。
 脚本路径：本技能目录下的 `scripts/office.py`（Python 3 标准库，零依赖）。
 下面命令中的 `<skill>` 指本技能目录。所有命令输出 JSON，退出码：
 0 成功，2 超时/无任务，3 未配对，4 审批被拒，5 本地校验失败。
@@ -39,12 +43,15 @@ Claude Code 填 `claude`，Qoder 填 `qodercn` 或 `qoder`，Qwen Code 填 `qwen
 
 ```bash
 python3 <skill>/scripts/office.py join \
-  --hub https://office.example.com \
+  --hub <你的Hub地址，取自接入指令> \
   --code <配对码> --machine <机器名> --region <地区> \
   --tool <工具名> --roots <允许工作的目录，逗号分隔>
 ```
 
-之后每次上线直接 `join --tool <工具名>`（令牌已保存在 `~/.pixel-office/config.json`）。
+之后每次上线直接 `join --tool <工具名>`（Hub 地址与令牌已保存在
+`~/.pixel-office/config.json`；换 Hub 服务器时用新指令重新 join 并带 `--hub <新地址>`）。
+首次 join 若没传 `--hub` 且本地无已保存地址，脚本会报错——这时向用户索取
+控制台向导生成的接入指令，不要编造或套用示例地址。
 join 成功后脚本已启动后台心跳，控制台里你的工位亮起。
 
 ### 2. 领任务
