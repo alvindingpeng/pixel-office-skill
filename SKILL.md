@@ -22,8 +22,20 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
 
 ## 铁律
 
+- **接入 = 在前台持续运行 `serve` 领活，这是接入的全部意义。**
+  确切命令（工具名按你所在的客户端填，如 codex）：
+  `python3 <skill>/scripts/office.py serve --tool codex`
+  （首次接入带向导指令给的参数：`serve --hub <Hub地址> --code <配对码> --machine <机器名> --region <地区> --tool codex --roots <目录>`。）
+  **这条命令未返回前不要结束回合、不要停下来向用户汇报「已上线」**——
+  它内部自动上线、保持心跳、持续等待，领到控制台批准的任务才返回。
+  你不在这个前台循环里，控制台派的任务就一直排队、无人领取，
+  用户只能看到「排队中」；只跑一次 join/status 就结束是最常见的错误。
+  正确循环：`serve`（等到任务返回）→ 执行并上报 → `complete`/`fail` →
+  **立即再次 `serve`**。唯一例外：用户明确说「下线 / 停止 / 不用接活了」
+  才运行 `leave` 退出循环。若你的客户端把长命令放后台会话运行，
+  必须持续轮询该会话直到它返回任务，不能放着不管就结束回合。
 - **没有控制台批准的任务，不许开工。** 只能执行 `wait` 领到的任务；
-  `wait` 领不到（超时）就如实告诉用户暂无已批准任务，不要自己找活干。
+  `wait` 领不到（超时）不要自己找活干，也不要结束会话——立即再次 `wait` 继续等。
 - **危险动作必须先 `request-approval` 等控制台批准**，包括但不限于：
   删文件、git push、部署/发布、安装软件包、改白名单目录之外的文件、
   改系统配置、对外发消息。审批被拒（退出码 4）**不许绕过、不许换个方式偷偷做**，
@@ -45,27 +57,29 @@ Qwen Code `qwen`、Qoder `qodercn`、OpenCode `opencode`、Cline `cline`、TRAE 
 Kimi Code `kimi`、GitHub Copilot `copilot`；其他支持 SKILL.md 的 agent 用自定义名
 （小写字母/数字/连字符/下划线）。
 
+首次接入一条命令完成上线+领活（在前台运行，领到任务才返回）：
+
 ```bash
-python3 <skill>/scripts/office.py join \
+python3 <skill>/scripts/office.py serve \
   --hub <你的Hub地址，取自接入指令> \
   --code <配对码> --machine <机器名> --region <地区> \
   --tool <工具名> --roots <允许工作的目录，逗号分隔>
 ```
 
-之后每次上线直接 `join --tool <工具名>`（Hub 地址与令牌已保存在
-`~/.pixel-office/config.json`；换 Hub 服务器时用新指令重新 join 并带 `--hub <新地址>`）。
-首次 join 若没传 `--hub` 且本地无已保存地址，脚本会报错——这时向用户索取
+之后每次接活直接 `serve --tool <工具名>`（Hub 地址与令牌已保存在
+`~/.pixel-office/config.json`；换 Hub 服务器时用新指令重新 serve 并带 `--hub <新地址>`）。
+首次接入若没传 `--hub` 且本地无已保存地址，脚本会报错——这时向用户索取
 控制台向导生成的接入指令，不要编造或套用示例地址。
-join 成功后脚本已启动后台心跳，控制台里你的工位亮起。
+serve 上线时会启动后台心跳并自检（输出含 `heartbeat_pid`、
+`heartbeat_alive`、`heartbeat_healthy`），控制台里你的工位亮起；
+随后持续前台等待领活。**命令未返回前不要结束回合。**
 
-### 2. 领任务
+### 2. 领任务（serve 内部自动循环，你只需等它返回）
 
-```bash
-python3 <skill>/scripts/office.py wait --tool <工具名> --timeout 300
-```
-
-- 领到任务：输出含 `task`（id、cwd、mode、prompt）。这是控制台已批准的任务，可以开工。
-- 超时无任务（退出码 2）：告诉用户暂无已批准任务；用户让你继续等就再次 wait。
+- 领到任务：serve 返回含 `task`（id、cwd、mode、prompt）。这是控制台已批准的任务，可以开工。
+- serve 默认无限等待（内部自动处理超时重等、断线重试、心跳死亡重启），
+  不需要你自己编排 wait 循环。单独的 `wait --tool <工具名>`（默认等 600 秒）
+  仅作调试用；用它时超时（退出码 2）必须立即再次 wait。
 
 ### 3. 执行中上报进度
 
@@ -98,7 +112,8 @@ python3 <skill>/scripts/office.py fail --tool <工具名> --reason "依赖服务
 ```
 
 complete 会自动附 `git diff --stat` 摘要和变更文件列表。
-上报后可继续 `wait` 领下一个任务（用户没说停就继续接活循环）。
+上报后**立即再次 `serve --tool <工具名>` 领下一个任务**，不要结束会话汇报；
+只有用户明确说下线/停止才退出循环。
 
 ### 6. 下线（用户说「下线」时）
 
@@ -117,5 +132,7 @@ python3 <skill>/scripts/office.py status --tool <工具名>
 - 多台机器/多地区：每台电脑、每个客户端各装一份技能各 join 一次，
   控制台里自动多一层楼/一个工位，任务只发给指定工位。
 - 断线：心跳和 wait 会自动重连；Hub 多入口在 join 时用多个 `--hub` 传入，
-  脚本按序故障切换。
+  脚本按序故障切换。排查「工位离线/任务排队」先运行 `status`：输出含本地
+  心跳进程是否存活（`heartbeat_alive`）与最近心跳结果，心跳状态文件在
+  `~/.pixel-office/heartbeat-<工具名>.json`；心跳死了就重新 `join` 并进入 wait 循环。
 - 配置与令牌在 `~/.pixel-office/config.json`（权限 0600），不要外传。

@@ -2,7 +2,7 @@
 """pixel-office 技能脚本：让 agent 客户端（Codex/Claude/Qoder/Qwen）接入像素办公室控制台。
 
 Python 3 标准库单文件，跨 Mac/Windows/Linux，零依赖。
-子命令：join / wait / report / request-approval / complete / fail / leave / status
+子命令：serve（推荐：上线+前台持续领活）/ join / wait / report / request-approval / complete / fail / leave / status
 退出码：0 成功；1 其他错误；2 超时/无任务；3 未配对；4 审批被拒；5 本地校验失败。
 所有输出为 JSON（给 agent 读），不要把令牌打印给用户或写进代码仓库。
 """
@@ -116,30 +116,151 @@ def require_agent(cfg, tool):
 
 # ---------- 心跳后台进程 ----------
 
+def heartbeat_status_path(tool):
+    return os.path.join(home_dir(), f"heartbeat-{tool}.json")
+
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+
+
+def write_heartbeat_status(tool, **fields):
+    """心跳进程把自身状态写到 config 同目录，便于排查在线保持问题。"""
+    try:
+        os.makedirs(home_dir(), exist_ok=True)
+        path = heartbeat_status_path(tool)
+        data = {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        data.update(fields)
+        data["tool"] = tool
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def read_heartbeat_status(tool):
+    try:
+        with open(heartbeat_status_path(tool), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def heartbeat_info(tool, agent=None):
+    """本地心跳进程存活与最近结果（status/join 自检共用）。"""
+    st = read_heartbeat_status(tool)
+    pid = (agent or {}).get("heartbeat_pid") or st.get("pid")
+    alive = pid_alive(pid) if pid else False
+    age = None
+    if st.get("last_ok_at"):
+        try:
+            age = max(0, int(time.time() - time.mktime(
+                time.strptime(st["last_ok_at"], "%Y-%m-%dT%H:%M:%S"))))
+        except (ValueError, OverflowError):
+            age = None
+    if not pid:
+        diagnosis = "没有心跳进程记录：尚未 join，或 join 时心跳没启动。运行 serve 重新上线并进入领活循环。"
+    elif not alive:
+        diagnosis = ("心跳进程已死（疑似随 agent 会话/沙箱进程树被回收，只跳了有限次就停）。"
+                     "工位会显示离线、任务排队无人领取。运行 serve 重新上线并在前台持续领活，不要只跑一次 join/status 就结束。")
+    elif age is not None and age > 60:
+        diagnosis = f"心跳进程存活但最近成功心跳在 {age} 秒前，可能连不上 Hub，看 heartbeat_last_error。"
+    else:
+        diagnosis = "心跳正常。"
+    return {
+        "heartbeat_pid": pid,
+        "heartbeat_alive": alive,
+        "heartbeat_started_at": st.get("started_at"),
+        "heartbeat_last_ok_at": st.get("last_ok_at"),
+        "heartbeat_last_ok_age_sec": age,
+        "heartbeat_last_error_at": st.get("last_error_at"),
+        "heartbeat_last_error": st.get("last_error"),
+        "heartbeat_diagnosis": diagnosis,
+        "heartbeat_status_file": heartbeat_status_path(tool),
+    }
+
+
 def heartbeat_loop(tool):
     interval = float(os.environ.get("PIXEL_OFFICE_HEARTBEAT_SEC", "10"))
+    write_heartbeat_status(tool, pid=os.getpid(), started_at=_now_iso(),
+                           last_ok_at=None, last_error_at=None, last_error=None)
     while True:
         cfg = load_config()
         _, agent = pick_agent(cfg, tool)
         if not agent or not agent.get("token") or agent.get("left"):
+            write_heartbeat_status(tool, pid=os.getpid(), stopped_at=_now_iso(),
+                                   last_error="agent 已下线或令牌缺失，心跳退出")
             return 0
         try:
             hub_request(cfg, "POST", "/api/bridge/heartbeat", {}, token=agent["token"], timeout=10)
-        except HubError:
-            pass
+            write_heartbeat_status(tool, pid=os.getpid(), last_ok_at=_now_iso(), last_error=None)
+        except HubError as e:
+            write_heartbeat_status(tool, pid=os.getpid(), last_error_at=_now_iso(),
+                                   last_error=f"HTTP {e.status}: {e.message}"[:300])
+        except Exception as e:  # 心跳进程不能因单次异常退出
+            write_heartbeat_status(tool, pid=os.getpid(), last_error_at=_now_iso(),
+                                   last_error=str(e)[:300])
         time.sleep(interval)
 
 
 def start_heartbeat(tool):
     stop_heartbeat(tool)
-    kwargs = {}
+    argv = [sys.executable, os.path.abspath(__file__), "_heartbeat", "--tool", tool]
     if os.name == "nt":
-        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB：
+        # 脱离父进程的 Job Object，避免 agent 会话/沙箱进程树被回收时心跳被连带杀掉。
+        # 部分环境不允许 breakaway（父 Job 未设 BREAKAWAY_OK），失败时回退不带该 flag 重试。
+        base = 0x00000008 | 0x00000200
+        try:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, creationflags=base | 0x01000000)
+        except OSError:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, creationflags=base)
     else:
-        kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_heartbeat", "--tool", tool],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **kwargs)
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
     return proc.pid
 
 
@@ -200,11 +321,41 @@ def cmd_join(args):
         agent["token"] = resp["token"]
     agents[tool] = agent
     save_config(cfg)
+    started = time.time()
     agent["heartbeat_pid"] = start_heartbeat(tool)
     save_config(cfg)
-    return out({"ok": True, "machine_id": resp["machine_id"], "tool": tool,
+    # 自检心跳进程：存活且在数秒内完成一次成功心跳，才算在线保持正常
+    info = heartbeat_info(tool, agent)
+    deadline = time.time() + 4
+    while time.time() < deadline:
+        info = heartbeat_info(tool, agent)
+        if not info["heartbeat_alive"]:
+            break
+        ok_at = info.get("heartbeat_last_ok_at")
+        if ok_at:
+            try:
+                if time.mktime(time.strptime(ok_at, "%Y-%m-%dT%H:%M:%S")) >= started - 1:
+                    break
+            except (ValueError, OverflowError):
+                break
+        time.sleep(0.3)
+    healthy = bool(info["heartbeat_alive"] and info.get("heartbeat_last_ok_at"))
+    result = {"ok": True, "machine_id": resp["machine_id"], "tool": tool,
                 "machine_name": machine, "region": region, "roots": roots,
-                "message": "已上线到像素办公室。接下来运行 wait 领任务（控制台批准的任务才能领到）。"})
+                **info, "heartbeat_healthy": healthy,
+                "message": "已上线到像素办公室。**现在必须立即在前台运行 serve 持续领活**（serve --tool <工具名>，领到任务才返回）："
+                           "不要 join 完就结束会话汇报，"
+                           "否则控制台派的任务会一直排队无人领取。只有用户明确说下线才 leave。"
+                           + ("" if healthy else " 警告：心跳进程自检未通过（见 heartbeat_* 字段），"
+                              "工位可能很快显示离线；请把 heartbeat_last_error 告诉用户，并保持 serve 前台循环（serve 本身也会保持在线）。")}
+    out(result)
+    if getattr(args, "wait", False):
+        # join --wait：上线后直接进入前台领活循环，减少 agent 自行编排出错
+        args.hub = None
+        args.code = None
+        args.max_wait = getattr(args, "max_wait", 0)
+        return cmd_serve(args)
+    return EXIT_OK
 
 
 def cmd_wait(args):
@@ -217,7 +368,10 @@ def cmd_wait(args):
         remaining = deadline - time.time()
         if remaining <= 0:
             return out({"ok": True, "task": None, "timeout": True,
-                        "message": "暂无已批准任务，可稍后再次 wait"}, EXIT_TIMEOUT)
+                        "next_action": "立即再次运行 wait（同一命令），持续循环领活",
+                        "message": "暂无已批准任务。**不要结束会话、不要停下来汇报**：立即再次运行 "
+                                   "wait 继续等（控制台随时可能派活，你不在 wait 循环里任务就会一直排队）。"
+                                   "只有用户明确说下线/停止才 leave。"}, EXIT_TIMEOUT)
         chunk = min(25, max(1, int(remaining)))
         try:
             resp = hub_request(cfg, "GET", f"/api/skill/wait?timeout={chunk}",
@@ -235,8 +389,69 @@ def cmd_wait(args):
                                      "started_at": time.time()}
             save_config(cfg)
             return out({"ok": True, "task": task,
-                        "message": "已领到控制台批准的任务。先 report 开始，再动手；危险动作先 request-approval。"})
+                        "message": "已领到控制台批准的任务。先 report 开始，再动手；危险动作先 request-approval。"
+                                   "complete/fail 上报后立即再次 wait 领下一个，不要结束会话。"})
         # task 为空但未到总超时，继续长轮询
+
+
+def cmd_serve(args):
+    """前台领活循环（推荐入口）：必要时先 join，然后持续 wait 直到领到任务才返回。
+
+    agent 只需在前台运行这一条命令并等它返回，不要自行编排 join/wait/重试：
+    内部自动处理 wait 超时重等、断线重试、心跳进程死亡后重启。
+    领到任务后命令返回 task，agent 执行并 complete/fail，然后再次运行 serve。
+    --max-wait 0 = 无限等（默认）；>0 则总等待超时后退出码 2 返回。
+    """
+    cfg = load_config()
+    tool = (args.tool or "").strip().lower()
+    _, agent = pick_agent(cfg, tool)
+    need_join = bool(args.hub or args.code or not agent or not agent.get("token") or agent.get("left"))
+    if need_join:
+        rc = cmd_join(args)
+        if rc != EXIT_OK:
+            return rc
+        cfg = load_config()
+        tool, agent = pick_agent(cfg, tool)
+    else:
+        # 已配对：心跳死了就重启（前台 wait 本身也保持在线，双保险）
+        info = heartbeat_info(tool, agent)
+        if not info["heartbeat_alive"]:
+            agent["heartbeat_pid"] = start_heartbeat(tool)
+            cfg["agents"][tool] = agent
+            save_config(cfg)
+    print(json.dumps({"ok": True, "event": "serving", "tool": tool,
+                      "message": "已进入前台领活循环，持续等待控制台派活。命令返回前不要结束回合；"
+                                 "领到任务后执行并 complete/fail，然后再次运行 serve。"},
+                     ensure_ascii=False), flush=True)
+    deadline = time.time() + args.max_wait if args.max_wait and args.max_wait > 0 else None
+    while True:
+        remaining = None if deadline is None else deadline - time.time()
+        if remaining is not None and remaining <= 0:
+            return out({"ok": True, "task": None, "timeout": True,
+                        "next_action": "立即再次运行 serve，持续前台领活",
+                        "message": "等待超时仍无任务。不要结束会话，立即再次运行 serve 继续等；"
+                                   "只有用户明确说下线才 leave。"}, EXIT_TIMEOUT)
+        chunk = 25 if remaining is None else min(25, max(1, int(remaining)))
+        try:
+            resp = hub_request(cfg, "GET", f"/api/skill/wait?timeout={chunk}",
+                               token=agent["token"], timeout=chunk + 10)
+        except HubError as e:
+            if e.status == 401:
+                return out({"ok": False, "error": "令牌失效，请用控制台向导的新配对码重新 serve --code <码>"},
+                           EXIT_UNPAIRED)
+            time.sleep(2)
+            continue
+        task = resp.get("task")
+        if task:
+            cfg = load_config()
+            _, agent = pick_agent(cfg, tool)
+            agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
+                                     "started_at": time.time()}
+            save_config(cfg)
+            return out({"ok": True, "task": task,
+                        "next_action": "执行任务 -> complete/fail -> 再次运行 serve",
+                        "message": "已领到控制台批准的任务。先 report 开始，再动手；危险动作先 request-approval。"
+                                   "complete/fail 上报后立即再次运行 serve 领下一个，不要结束会话。"})
 
 
 def cmd_report(args):
@@ -346,7 +561,9 @@ def cmd_finish(args, success):
     agent.pop("current_task", None)
     save_config(cfg)
     return out({"ok": True, "task_id": task_id, "changed_files": changed, "diff_stat": diff,
-                "message": "已上报" + ("完成" if success else "失败") + "。可继续 wait 领下一个任务。"})
+                "next_action": "立即再次运行 serve，持续前台领活",
+                "message": "已上报" + ("完成" if success else "失败") +
+                           "。**立即再次 serve 领下一个任务，不要结束会话汇报**；只有用户明确说下线才 leave。"})
 
 
 def cmd_leave(args):
@@ -372,11 +589,17 @@ def cmd_status(args):
     tool, agent, err = require_agent(cfg, args.tool)
     if err is not None:
         return err
+    local = heartbeat_info(tool, agent)
     try:
         resp = hub_request(cfg, "GET", "/api/skill/status", token=agent["token"], timeout=10)
     except HubError as e:
-        return out({"ok": False, "error": e.message}, EXIT_ERR)
-    return out({"ok": True, "tool": tool, **resp})
+        return out({"ok": False, "tool": tool, "error": e.message, **local}, EXIT_ERR)
+    hint = ""
+    if not local["heartbeat_alive"]:
+        hint = ("本地心跳进程未存活：工位会显示离线、派的任务会排队无人领取。"
+                "运行 serve 恢复心跳并进入前台领活循环，不要只跑一次 join/status 就结束。")
+    return out({"ok": True, "tool": tool, **resp, **local,
+                **({"message": hint} if hint else {})})
 
 
 def main(argv=None):
@@ -391,9 +614,20 @@ def main(argv=None):
     p.add_argument("--region", help="地区标签，如 本地/国内/美西")
     p.add_argument("--tool", required=True, help="本客户端工具名：claude/codex/workbuddy/codebuddy/antigravity/openbot/deepseek/cursor/gemini/qwen/qodercn/opencode/cline/trae/kimi/copilot 或自定义名（小写字母/数字/连字符/下划线）")
     p.add_argument("--roots", help="目录白名单，逗号分隔，默认当前目录")
+    p.add_argument("--wait", action="store_true",
+                   help="上线后直接进入前台领活循环（等同 join 后 serve），领到任务才返回")
 
-    p = sub.add_parser("wait", help="长轮询领已批准任务")
-    p.add_argument("--tool"); p.add_argument("--timeout", type=int, default=120)
+    p = sub.add_parser("serve", help="推荐入口：必要时先上线，然后前台持续领活直到领到任务才返回（内部自动重等/重连/重启心跳）")
+    p.add_argument("--hub", action="append", help="Hub 地址（首次接入必填，取自控制台向导指令）")
+    p.add_argument("--code", help="控制台生成的一次性配对码（首次接入）")
+    p.add_argument("--machine", help="机器名，默认主机名/已保存值")
+    p.add_argument("--region", help="地区标签")
+    p.add_argument("--tool", required=True, help="本客户端工具名，如 codex/claude/workbuddy")
+    p.add_argument("--roots", help="目录白名单，逗号分隔")
+    p.add_argument("--max-wait", type=int, default=0, help="最长等待秒数，0=无限等直到领到任务（默认）")
+
+    p = sub.add_parser("wait", help="长轮询领已批准任务（默认等 600 秒；超时立即再次 wait 循环，不要结束会话）")
+    p.add_argument("--tool"); p.add_argument("--timeout", type=int, default=600)
 
     p = sub.add_parser("report", help="上报进度")
     p.add_argument("--tool"); p.add_argument("--task")
@@ -426,6 +660,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.cmd == "join":
         return cmd_join(args)
+    if args.cmd == "serve":
+        return cmd_serve(args)
     if args.cmd == "wait":
         return cmd_wait(args)
     if args.cmd == "report":
