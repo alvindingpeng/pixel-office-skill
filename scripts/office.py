@@ -22,8 +22,43 @@ EXIT_OK, EXIT_ERR, EXIT_TIMEOUT, EXIT_UNPAIRED, EXIT_REJECTED, EXIT_INVALID = 0,
 
 
 def out(obj, code=EXIT_OK):
-    print(json.dumps(obj, ensure_ascii=False))
+    # ensure_ascii=True：中文输出为 \uXXXX 转义，Windows GBK 等任意代码页终端都不会乱码，
+    # agent 解析 JSON 后自动还原中文。任务原文另以 UTF-8 文件 current-task-<tool>.json 为准。
+    print(json.dumps(obj, ensure_ascii=True))
     return code
+
+
+def read_text_arg(value, file_path, label):
+    """中文长文本优先从 UTF-8 文件读，避免 GBK 终端传中文参数乱码。返回 (text, error)。"""
+    if file_path:
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                return f.read().strip(), None
+        except (OSError, UnicodeDecodeError) as e:
+            return None, f"读取 {label} 文件失败（须为 UTF-8 文本）: {e}"
+    return (value or "").strip(), None
+
+
+def current_task_path(tool):
+    return os.path.join(home_dir(), f"current-task-{tool}.json")
+
+
+def claim_task(cfg, tool, agent, task):
+    """领取任务：保存 current_task，并把任务完整 JSON 以 UTF-8 写文件（prompt/cwd 以文件为准）。"""
+    agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
+                             "started_at": time.time()}
+    cfg.setdefault("agents", {})[tool] = agent
+    save_config(cfg)
+    path = current_task_path(tool)
+    try:
+        os.makedirs(home_dir(), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(task, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        path = None
+    return path
 
 
 def home_dir():
@@ -385,11 +420,11 @@ def cmd_wait(args):
         if task:
             cfg = load_config()
             _, agent = pick_agent(cfg, tool)
-            agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
-                                     "started_at": time.time()}
-            save_config(cfg)
-            return out({"ok": True, "task": task,
-                        "message": "已领到控制台批准的任务。先 report 开始，再动手；危险动作先 request-approval。"
+            task_file = claim_task(cfg, tool, agent, task)
+            return out({"ok": True, "task": task, "task_file": task_file,
+                        "message": "已领到控制台批准的任务。任务 prompt/cwd 以 task_file（UTF-8 JSON）为准，"
+                                   "终端显示乱码时不要猜、不要因此放弃，读文件。先 report 开始，再动手；"
+                                   "危险动作先 request-approval。complete 必须 --summary 写清结果本身；"
                                    "complete/fail 上报后立即再次 wait 领下一个，不要结束会话。"})
         # task 为空但未到总超时，继续长轮询
 
@@ -422,7 +457,7 @@ def cmd_serve(args):
     print(json.dumps({"ok": True, "event": "serving", "tool": tool,
                       "message": "已进入前台领活循环，持续等待控制台派活。命令返回前不要结束回合；"
                                  "领到任务后执行并 complete/fail，然后再次运行 serve。"},
-                     ensure_ascii=False), flush=True)
+                     ensure_ascii=True), flush=True)
     deadline = time.time() + args.max_wait if args.max_wait and args.max_wait > 0 else None
     while True:
         remaining = None if deadline is None else deadline - time.time()
@@ -445,12 +480,13 @@ def cmd_serve(args):
         if task:
             cfg = load_config()
             _, agent = pick_agent(cfg, tool)
-            agent["current_task"] = {"id": task["id"], "cwd": task["cwd"],
-                                     "started_at": time.time()}
-            save_config(cfg)
-            return out({"ok": True, "task": task,
-                        "next_action": "执行任务 -> complete/fail -> 再次运行 serve",
-                        "message": "已领到控制台批准的任务。先 report 开始，再动手；危险动作先 request-approval。"
+            task_file = claim_task(cfg, tool, agent, task)
+            return out({"ok": True, "task": task, "task_file": task_file,
+                        "next_action": "读 task_file 执行任务 -> complete --summary 写清结果 -> 再次运行 serve",
+                        "message": "已领到控制台批准的任务。任务 prompt/cwd 以 task_file（UTF-8 JSON）为准，"
+                                   "终端显示乱码时不要猜、不要因此放弃，读文件。先 report 开始，再动手；"
+                                   "危险动作先 request-approval。complete 必须 --summary 写清结果本身"
+                                   "（查天气类把答案写进 summary，不要只写「已完成」）；"
                                    "complete/fail 上报后立即再次运行 serve 领下一个，不要结束会话。"})
 
 
@@ -460,10 +496,13 @@ def cmd_report(args):
     if err is not None:
         return err
     task_id = args.task or (agent.get("current_task") or {}).get("id", "")
+    text, err = read_text_arg(args.text, getattr(args, "text_file", None), "--text")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
     try:
         hub_request(cfg, "POST", "/api/skill/report",
                     {"task_id": task_id, "kind": args.kind, "status": args.status or "",
-                     "text": args.text or ""}, token=agent["token"])
+                     "text": text}, token=agent["token"])
     except HubError as e:
         return out({"ok": False, "error": e.message}, EXIT_ERR)
     return out({"ok": True})
@@ -475,9 +514,12 @@ def cmd_request_approval(args):
     if err is not None:
         return err
     task_id = args.task or (agent.get("current_task") or {}).get("id", "")
+    detail, err = read_text_arg(args.detail, getattr(args, "detail_file", None), "--detail")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
     try:
         ap = hub_request(cfg, "POST", "/api/skill/approval-requests",
-                         {"task_id": task_id, "action": args.action, "detail": args.detail or ""},
+                         {"task_id": task_id, "action": args.action, "detail": detail},
                          token=agent["token"])
     except HubError as e:
         return out({"ok": False, "error": e.message}, EXIT_ERR)
@@ -543,13 +585,30 @@ def cmd_finish(args, success):
     task_id = args.task or current.get("id", "")
     if not task_id:
         return out({"ok": False, "error": "没有当前任务，请用 --task 指定"}, EXIT_INVALID)
+    summary, err = read_text_arg(getattr(args, "summary", ""), getattr(args, "summary_file", None), "--summary")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    reason, err = read_text_arg(getattr(args, "reason", ""), getattr(args, "reason_file", None), "--reason")
+    if err:
+        return out({"ok": False, "error": err}, EXIT_INVALID)
+    if success and not summary:
+        return out({"ok": False, "error": "complete 必须带 --summary 写清任务结果本身"
+                    "（如查天气把天气答案写进去，不要只写「已完成」）；"
+                    "中文长结果先写 UTF-8 文件再用 --summary-file <文件> 传，避免终端编码乱码"},
+                   EXIT_INVALID)
+    if not success and not (reason or summary):
+        return out({"ok": False, "error": "fail 必须带 --reason 写清失败原因；"
+                    "中文长文本先写 UTF-8 文件再用 --reason-file <文件> 传，避免终端编码乱码"},
+                   EXIT_INVALID)
+    if not success and not reason:
+        reason = summary
     cwd = args.cwd or current.get("cwd") or os.getcwd()
     if not cwd_in_roots(cwd, agent.get("roots")):
         return out({"ok": False, "error": f"任务目录 {cwd} 不在 join 时声明的白名单 {agent.get('roots')} 内，拒绝上报完成"}, EXIT_INVALID)
     diff, changed = git_report(cwd)
     duration_ms = int((time.time() - current.get("started_at", time.time())) * 1000) if current else 0
-    body = {"task_id": task_id, "final_output": args.summary or "",
-            "reason": getattr(args, "reason", "") or "",
+    body = {"task_id": task_id, "final_output": summary if success else (summary or reason),
+            "reason": reason,
             "diff_stat": diff, "changed_files": changed, "duration_ms": duration_ms}
     try:
         hub_request(cfg, "POST", "/api/skill/complete" if success else "/api/skill/fail",
@@ -634,19 +693,24 @@ def main(argv=None):
     p.add_argument("--kind", default="log", choices=["status", "log", "tool", "file"])
     p.add_argument("--status", choices=["thinking", "working", "waiting_approval", "error", "done", "idle"])
     p.add_argument("--text", default="")
+    p.add_argument("--text-file", help="从 UTF-8 文件读 --text（中文内容优先用这个，防终端编码乱码）")
 
     p = sub.add_parser("request-approval", help="危险动作先请求控制台批准（阻塞等待）")
     p.add_argument("--tool"); p.add_argument("--task")
     p.add_argument("--action", required=True); p.add_argument("--detail", default="")
+    p.add_argument("--detail-file", help="从 UTF-8 文件读 --detail")
     p.add_argument("--timeout", type=int, default=600)
 
-    p = sub.add_parser("complete", help="上报任务完成（自动附 git diff 摘要）")
+    p = sub.add_parser("complete", help="上报任务完成（--summary 必填结果本身，自动附 git diff 摘要）")
     p.add_argument("--tool"); p.add_argument("--task"); p.add_argument("--cwd")
-    p.add_argument("--summary", default="")
+    p.add_argument("--summary", default="", help="任务结果本身（必填，如天气答案，不要只写「已完成」）")
+    p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary（中文长结果优先用这个）")
 
-    p = sub.add_parser("fail", help="上报任务失败")
+    p = sub.add_parser("fail", help="上报任务失败（--reason 必填失败原因）")
     p.add_argument("--tool"); p.add_argument("--task"); p.add_argument("--cwd")
-    p.add_argument("--summary", default=""); p.add_argument("--reason", default="")
+    p.add_argument("--summary", default=""); p.add_argument("--summary-file", help="从 UTF-8 文件读 --summary")
+    p.add_argument("--reason", default="", help="失败原因（必填）")
+    p.add_argument("--reason-file", help="从 UTF-8 文件读 --reason")
 
     p = sub.add_parser("leave", help="下线")
     p.add_argument("--tool")

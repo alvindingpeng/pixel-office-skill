@@ -41,6 +41,14 @@ description: 接入像素 Agent 办公室控制台接活。当用户说「接入
   改系统配置、对外发消息。审批被拒（退出码 4）**不许绕过、不许换个方式偷偷做**，
   换方案或向用户说明。审批超时（退出码 2）同样不许先做。
 - 只在任务指定的 `cwd`（且在 join 声明的目录白名单内）工作。
+- **任务原文以文件为准，终端乱码不许放弃任务。** serve/wait 领到任务时输出含
+  `task_file`（`~/.pixel-office/current-task-<工具名>.json`，UTF-8），
+  prompt/cwd 以该文件内容为准；stdout JSON 已做 ASCII 转义，解析后即还原中文。
+  终端里看到乱码是代码页问题，读 task_file，不要猜、不要以乱码为由 fail。
+- **complete 必须写清结果本身，fail 必须写清原因。** `--summary` 写用户要的答案
+  （查天气就把天气写进去），不要只写「已完成」；无 summary 脚本会本地拒绝。
+  中文长文本先写 UTF-8 文件，再用 `--summary-file` / `--reason-file` / `--text-file` 传，
+  避免在 GBK 等终端里传中文参数乱码。
 - 不要把配置里的令牌打印、提交到仓库或发给任何人。
 
 ## 工作流
@@ -76,7 +84,8 @@ serve 上线时会启动后台心跳并自检（输出含 `heartbeat_pid`、
 
 ### 2. 领任务（serve 内部自动循环，你只需等它返回）
 
-- 领到任务：serve 返回含 `task`（id、cwd、mode、prompt）。这是控制台已批准的任务，可以开工。
+- 领到任务：serve 返回含 `task`（id、cwd、mode、prompt）与 `task_file`。
+  这是控制台已批准的任务，可以开工；prompt/cwd 以 task_file（UTF-8）为准。
 - serve 默认无限等待（内部自动处理超时重等、断线重试、心跳死亡重启），
   不需要你自己编排 wait 循环。单独的 `wait --tool <工具名>`（默认等 600 秒）
   仅作调试用；用它时超时（退出码 2）必须立即再次 wait。
@@ -107,10 +116,14 @@ python3 <skill>/scripts/office.py request-approval --tool <工具名> \
 ### 5. 完成 / 失败上报
 
 ```bash
-python3 <skill>/scripts/office.py complete --tool <工具名> --summary "修复了空指针，测试全过"
+python3 <skill>/scripts/office.py complete --tool <工具名> --summary "金边今日晴到局部多云，最高30°C、最低23°C，降雨概率低"
+# 中文长结果：先把结果写进 UTF-8 文件，再传文件（防终端编码乱码）
+python3 <skill>/scripts/office.py complete --tool <工具名> --summary-file <结果文件>
 python3 <skill>/scripts/office.py fail --tool <工具名> --reason "依赖服务连不上，无法验证"
 ```
 
+`--summary` 必填且必须是结果本身（用户在控制台任务卡上看的就是它），
+只写「已完成」等于没汇报；`fail` 的 `--reason` 同样必填。
 complete 会自动附 `git diff --stat` 摘要和变更文件列表。
 上报后**立即再次 `serve --tool <工具名>` 领下一个任务**，不要结束会话汇报；
 只有用户明确说下线/停止才退出循环。
